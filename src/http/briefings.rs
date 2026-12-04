@@ -201,7 +201,13 @@ pub async fn generate(
 
     // 空请求不调模型 — 存一条 reason = no_new_items 的空简报。
     if inputs.is_empty() {
-        let b = assemble_briefing(date, Vec::new(), &inputs, "none".to_string(), Some("no_new_items"));
+        let b = assemble_briefing(
+            date,
+            Vec::new(),
+            &inputs,
+            "none".to_string(),
+            Some("no_new_items"),
+        );
         if let Err(e) = state.store.save_briefing(&b).await {
             return map_err(e);
         }
@@ -212,7 +218,11 @@ pub async fn generate(
     // 不调模型（model 记 "none"），同样过 enforce_limits 上限。
     if let Some(general) = &req.general {
         let lines = briefing::general_lines(general, &inputs);
-        let reason = if lines.is_empty() { Some("nothing_matched") } else { None };
+        let reason = if lines.is_empty() {
+            Some("nothing_matched")
+        } else {
+            None
+        };
         let b = assemble_briefing(date, lines, &inputs, "none".to_string(), reason);
         if let Err(e) = state.store.save_briefing(&b).await {
             return map_err(e);
@@ -237,17 +247,21 @@ pub async fn generate(
             Json(b).into_response()
         }
         Ok(DistillOutcome::NothingMatched) => {
-            let b = assemble_briefing(date, Vec::new(), &inputs, "none".to_string(), Some("nothing_matched"));
+            let b = assemble_briefing(
+                date,
+                Vec::new(),
+                &inputs,
+                "none".to_string(),
+                Some("nothing_matched"),
+            );
             if let Err(e) = state.store.save_briefing(&b).await {
                 return map_err(e);
             }
             Json(b).into_response()
         }
-        Err(DistillError::Model(f)) => error_response(
-            StatusCode::BAD_GATEWAY,
-            "model_unavailable",
-            f.kind_str(),
-        ),
+        Err(DistillError::Model(f)) => {
+            error_response(StatusCode::BAD_GATEWAY, "model_unavailable", f.kind_str())
+        }
         Err(DistillError::BadOutput) => error_response(
             StatusCode::BAD_GATEWAY,
             "invalid_output",
@@ -273,11 +287,7 @@ pub async fn today(State(state): State<Sin90State>, Query(q): Query<TodayQuery>)
 /// `POST /briefings/heard {"date", "ids"}` — 把这些条目标为已听，未知 id
 /// 忽略；返回 200 + 更新后的简报对象（human key）。当天没有简报 → 404
 /// `no_briefing`。
-pub async fn heard(
-    State(state): State<Sin90State>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+pub async fn heard(State(state): State<Sin90State>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(r) = state.require_human(&headers) {
         return r;
     }

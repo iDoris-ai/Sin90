@@ -207,10 +207,7 @@ mod tests {
             .await
             .unwrap();
         let got = store
-            .mark_briefing_heard(
-                "2026-12-04",
-                &["b".to_string(), "no-such-id".to_string()],
-            )
+            .mark_briefing_heard("2026-12-04", &["b".to_string(), "no-such-id".to_string()])
             .await
             .unwrap()
             .unwrap();

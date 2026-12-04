@@ -98,7 +98,16 @@ pub struct BriefingLine {
 /// Request-level validation (contract: `items` ≤ 50; `id`/`title`/`url`
 /// required and non-empty). Returns the first violation as a human-readable
 /// message for the 400 response.
-pub fn validate_request(date: &str, source: &str, items: &[BriefingItemInput]) -> Result<(), String> {
+/// Per-field caps for one request item (chars). Generous: the blog's titles
+/// are ≤20 and its `detail` ≤150; these only stop abuse, not normal input.
+pub const MAX_TITLE_CHARS: usize = 200;
+pub const MAX_DESCRIPTION_CHARS: usize = 2000;
+
+pub fn validate_request(
+    date: &str,
+    source: &str,
+    items: &[BriefingItemInput],
+) -> Result<(), String> {
     if crate::core::canonical_iso_date(date).is_none() {
         return Err(format!("date must be YYYY-MM-DD, got {date:?}"));
     }
@@ -120,6 +129,24 @@ pub fn validate_request(date: &str, source: &str, items: &[BriefingItemInput]) -
         }
         if it.url.is_empty() {
             return Err(format!("item {} needs a non-empty url", it.id));
+        }
+        // Bound what one request can push into a single local model call and
+        // into storage (PR #105 review N1). Counted in chars.
+        for (field, value, cap) in [
+            ("title", Some(it.title.as_str()), MAX_TITLE_CHARS),
+            (
+                "description",
+                it.description.as_deref(),
+                MAX_DESCRIPTION_CHARS,
+            ),
+            ("one_liner", it.one_liner.as_deref(), MAX_DESCRIPTION_CHARS),
+        ] {
+            if let Some(v) = value {
+                let n = v.chars().count();
+                if n > cap {
+                    return Err(format!("item {}: {field} is {n} chars, max {cap}", it.id));
+                }
+            }
         }
     }
     Ok(())
@@ -251,6 +278,8 @@ fn sentence_cap(domain: Option<&str>) -> usize {
     }
 }
 
+/// Exact, case-sensitive match on `"world"` (the blog emits it lowercase;
+/// `"World"` or `"world "` count as an ordinary domain with the 50-char cap).
 fn is_world(domain: Option<&str>) -> bool {
     domain == Some(WORLD_DOMAIN)
 }
@@ -271,14 +300,24 @@ fn is_world(domain: Option<&str>) -> bool {
 pub fn enforce_limits(mut lines: Vec<BriefingLine>) -> Vec<BriefingLine> {
     lines.retain(|l| l.sentence.chars().count() <= sentence_cap(l.domain.as_deref()));
 
-    while lines.iter().filter(|l| is_world(l.domain.as_deref())).count() > MAX_WORLD_ITEMS {
+    while lines
+        .iter()
+        .filter(|l| is_world(l.domain.as_deref()))
+        .count()
+        > MAX_WORLD_ITEMS
+    {
         let idx = lines
             .iter()
             .rposition(|l| is_world(l.domain.as_deref()))
             .expect("count > 0");
         lines.remove(idx);
     }
-    while lines.iter().filter(|l| !is_world(l.domain.as_deref())).count() > MAX_OTHER_ITEMS {
+    while lines
+        .iter()
+        .filter(|l| !is_world(l.domain.as_deref()))
+        .count()
+        > MAX_OTHER_ITEMS
+    {
         let idx = lines
             .iter()
             .rposition(|l| !is_world(l.domain.as_deref()))
@@ -313,11 +352,19 @@ pub fn enforce_limits(mut lines: Vec<BriefingLine>) -> Vec<BriefingLine> {
 /// duplicate ids (first occurrence wins), attach each line its item's
 /// `domain`, then run [`enforce_limits`].
 #[must_use]
-pub fn select_lines(replies: Vec<ModelReplyItem>, inputs: &[BriefingItemInput]) -> Vec<BriefingLine> {
+pub fn select_lines(
+    replies: Vec<ModelReplyItem>,
+    inputs: &[BriefingItemInput],
+) -> Vec<BriefingLine> {
     let known: HashSet<&str> = inputs.iter().map(|i| i.id.as_str()).collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut lines: Vec<BriefingLine> = Vec::new();
     for r in replies {
+        // Same rule as the no-extract mode: a blank sentence would play as
+        // silence and slip under every character cap.
+        if r.sentence.trim().is_empty() {
+            continue;
+        }
         if !known.contains(r.id.as_str()) || !seen.insert(r.id.clone()) {
             continue;
         }
@@ -516,7 +563,10 @@ mod tests {
             lines.push(line(&format!("t{i}"), &"科".repeat(50), Some("agent")));
         }
         let kept = enforce_limits(lines);
-        let world = kept.iter().filter(|l| l.domain.as_deref() == Some("world")).count();
+        let world = kept
+            .iter()
+            .filter(|l| l.domain.as_deref() == Some("world"))
+            .count();
         let tech = kept.len() - world;
         assert_eq!((world, tech), (10, 10));
         assert_eq!(kept.last().unwrap().id, "t9");
@@ -530,8 +580,56 @@ mod tests {
             input_with("c", Some("真的一句话。"), None),
         ];
         let general = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let ids: Vec<String> = general_lines(&general, &inputs).into_iter().map(|l| l.id).collect();
+        let ids: Vec<String> = general_lines(&general, &inputs)
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
         assert_eq!(ids, ["c"]);
+    }
+
+    #[test]
+    fn blank_sentences_from_the_model_are_dropped() {
+        let inputs = vec![
+            input_with("a", None, None),
+            input_with("b", None, None),
+            input_with("c", None, None),
+        ];
+        let replies = vec![
+            ModelReplyItem {
+                id: "a".into(),
+                sentence: "   ".into(),
+            },
+            ModelReplyItem {
+                id: "b".into(),
+                sentence: "".into(),
+            },
+            ModelReplyItem {
+                id: "c".into(),
+                sentence: "一句真话。".into(),
+            },
+        ];
+        let ids: Vec<String> = select_lines(replies, &inputs)
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(ids, ["c"]);
+    }
+
+    #[test]
+    fn oversized_fields_are_rejected() {
+        let mut it = input_with("a", None, None);
+        it.title = "标".repeat(MAX_TITLE_CHARS + 1);
+        assert!(validate_request("2026-12-04", "mushroom", &[it])
+            .unwrap_err()
+            .contains("title"));
+        let mut it = input_with("a", None, None);
+        it.description = Some("述".repeat(MAX_DESCRIPTION_CHARS + 1));
+        assert!(validate_request("2026-12-04", "mushroom", &[it])
+            .unwrap_err()
+            .contains("description"));
+        let mut it = input_with("a", None, None);
+        it.title = "标".repeat(MAX_TITLE_CHARS);
+        assert!(validate_request("2026-12-04", "mushroom", &[it]).is_ok());
     }
 
     fn line(id: &str, sentence: &str, domain: Option<&str>) -> BriefingLine {
@@ -598,7 +696,10 @@ mod tests {
     #[test]
     fn briefing_parse_model_reply_rejects_invalid_json_and_unknown_fields() {
         assert_eq!(parse_model_reply("not json"), Err("bad_output"));
-        assert_eq!(parse_model_reply("{\"items\": []} extra"), Err("bad_output"));
+        assert_eq!(
+            parse_model_reply("{\"items\": []} extra"),
+            Err("bad_output")
+        );
         assert_eq!(
             parse_model_reply("{\"items\": [], \"extra\": 1}"),
             Err("bad_output")
@@ -624,10 +725,7 @@ mod tests {
         let lines = select_lines(replies, &items);
         assert_eq!(
             lines,
-            vec![
-                line("a", "甲。", None),
-                line("b", "乙。", None),
-            ]
+            vec![line("a", "甲。", None), line("b", "乙。", None),]
         );
     }
 
@@ -676,7 +774,11 @@ mod tests {
         ];
         let kept = enforce_limits(lines);
         let ids: Vec<&str> = kept.iter().map(|l| l.id.as_str()).collect();
-        assert_eq!(ids, vec!["w2", "o2"], "over-long lines dropped whole, never truncated");
+        assert_eq!(
+            ids,
+            vec!["w2", "o2"],
+            "over-long lines dropped whole, never truncated"
+        );
         assert_eq!(kept[0].sentence.chars().count(), MAX_WORLD_SENTENCE_CHARS);
         assert_eq!(kept[1].sentence.chars().count(), MAX_SENTENCE_CHARS);
     }
@@ -693,11 +795,15 @@ mod tests {
         let kept = enforce_limits(lines);
         assert_eq!(kept.len(), MAX_BRIEFING_ITEMS);
         assert_eq!(
-            kept.iter().filter(|l| l.domain.as_deref() == Some("world")).count(),
+            kept.iter()
+                .filter(|l| l.domain.as_deref() == Some("world"))
+                .count(),
             MAX_WORLD_ITEMS
         );
         assert_eq!(
-            kept.iter().filter(|l| l.domain.as_deref() != Some("world")).count(),
+            kept.iter()
+                .filter(|l| l.domain.as_deref() != Some("world"))
+                .count(),
             MAX_OTHER_ITEMS
         );
         // Dropped from each end: the FIRST ten of each kind survive.
@@ -725,7 +831,9 @@ mod tests {
         let kept = enforce_limits(lines);
         assert_eq!(kept.len(), MAX_BRIEFING_ITEMS);
         assert_eq!(
-            kept.iter().filter(|l| l.domain.as_deref() == Some("world")).count(),
+            kept.iter()
+                .filter(|l| l.domain.as_deref() == Some("world"))
+                .count(),
             MAX_WORLD_ITEMS,
             "world lines survive the 900-char trim"
         );
@@ -734,7 +842,10 @@ mod tests {
             .filter(|l| l.domain.as_deref() != Some("world"))
             .map(|l| l.id.as_str())
             .collect();
-        assert_eq!(others, vec!["o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9"]);
+        assert_eq!(
+            others,
+            vec!["o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9"]
+        );
         let total: usize = kept.iter().map(|l| l.sentence.chars().count()).sum();
         assert!(total <= MAX_TOTAL_CHARS, "total {total}");
     }
@@ -839,6 +950,9 @@ mod tests {
             cause: crate::ai::ports::UnavailableCause::NoProvider,
         }));
         let err = distill(&inputs(&["a"]), &model).await.unwrap_err();
-        assert!(matches!(err, DistillError::Model(ModelFailure::Unavailable { .. })));
+        assert!(matches!(
+            err,
+            DistillError::Model(ModelFailure::Unavailable { .. })
+        ));
     }
 }

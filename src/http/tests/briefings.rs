@@ -90,11 +90,19 @@ async fn briefing_generate_rejects_over_50_items_with_400() {
     let (app, caller) = app_with_model(Ok(ok_reply(r#"{"items":[]}"#))).await;
     let items: Vec<Value> = (0..51).map(|i| item(&format!("i{i}"))).collect();
     let resp = app
-        .oneshot(human_req("POST", "/briefings/generate", generate_body(DATE, items)))
+        .oneshot(human_req(
+            "POST",
+            "/briefings/generate",
+            generate_body(DATE, items),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(caller.calls.load(Ordering::SeqCst), 0, "400 must not call the model");
+    assert_eq!(
+        caller.calls.load(Ordering::SeqCst),
+        0,
+        "400 must not call the model"
+    );
 }
 
 #[tokio::test]
@@ -155,12 +163,16 @@ async fn briefing_generate_rejects_bad_date_and_unknown_source_with_400() {
 async fn briefing_generate_requires_an_actor_key() {
     let (app, _caller) = app_with_model(Ok(ok_reply(r#"{"items":[]}"#))).await;
     let resp = app
-        .oneshot(axum::http::Request::builder()
-            .method("POST")
-            .uri("/briefings/generate")
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(generate_body(DATE, vec![item("a")]).to_string()))
-            .unwrap())
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/briefings/generate")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    generate_body(DATE, vec![item("a")]).to_string(),
+                ))
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -173,7 +185,11 @@ async fn briefing_generate_empty_items_returns_no_new_items_without_calling_the_
     let (app, caller) = app_with_model(Ok(ok_reply(r#"{"items":[]}"#))).await;
     let resp = app
         .clone()
-        .oneshot(human_req("POST", "/briefings/generate", generate_body(DATE, vec![])))
+        .oneshot(human_req(
+            "POST",
+            "/briefings/generate",
+            generate_body(DATE, vec![]),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -319,10 +335,8 @@ async fn briefing_generate_without_model_port_is_502() {
 
 #[tokio::test]
 async fn briefing_regenerate_same_day_overwrites_and_resets_heard() {
-    let (app, _caller) = app_with_model(Ok(ok_reply(
-        r#"{"items":[{"id":"a","sentence":"甲。"}]}"#,
-    )))
-    .await;
+    let (app, _caller) =
+        app_with_model(Ok(ok_reply(r#"{"items":[{"id":"a","sentence":"甲。"}]}"#))).await;
     let resp = app
         .clone()
         .oneshot(human_req(
@@ -451,7 +465,11 @@ async fn briefing_generate_and_heard_reject_the_automation_key_with_403() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(body_json(resp).await["error"]["code"], "forbidden");
-    assert_eq!(caller.calls.load(Ordering::SeqCst), 0, "403 must not call the model");
+    assert_eq!(
+        caller.calls.load(Ordering::SeqCst),
+        0,
+        "403 must not call the model"
+    );
 
     let resp = app
         .oneshot(automation_req(
@@ -498,7 +516,11 @@ async fn briefing_generate_rejects_invalid_confidence_with_400() {
             ))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "confidence {c} must be accepted");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "confidence {c} must be accepted"
+        );
     }
 }
 
@@ -615,7 +637,11 @@ async fn briefing_generate_no_extract_mode_enforces_world_30_char_cap() {
         .iter()
         .map(|i| i["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["w2", "o2"], "over-long sentences dropped whole, not truncated");
+    assert_eq!(
+        ids,
+        vec!["w2", "o2"],
+        "over-long sentences dropped whole, not truncated"
+    );
 }
 
 #[tokio::test]
