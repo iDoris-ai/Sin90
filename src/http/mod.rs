@@ -27,6 +27,7 @@ mod ai_decompose;
 mod ai_propose;
 pub mod ai_runs;
 mod ai_summarize;
+mod briefings;
 mod data;
 mod period_plans;
 mod progress;
@@ -231,7 +232,15 @@ pub fn router(state: Sin90State, mounted: bool) -> axum::Router {
         // New (T5.3.1, design §11.4.2): same posture as `/ai/classify`/
         // `/ai/propose` above.
         .route("/ai/summarize", post(ai_summarize::trigger_summarize))
-        .route("/ai/runs/{run_id}", get(ai_runs::get_ai_run));
+        .route("/ai/runs/{run_id}", get(ai_runs::get_ai_run))
+        // New (issue #102, 简报 P0): briefing generate/heard require the
+        // HUMAN key like `POST /areas` (NOT `require_any_actor` like the
+        // `/ai/*` triggers above — an automation key must not write briefings);
+        // `today` is ungated like `GET /tasks`. Not under `/_a24/*`; registered
+        // in both standalone and mounted mode.
+        .route("/briefings/generate", post(briefings::generate))
+        .route("/briefings/today", get(briefings::today))
+        .route("/briefings/heard", post(briefings::heard));
     if mounted {
         r = r.route("/_a24/scheduler/fired", post(scheduler_fired));
     }

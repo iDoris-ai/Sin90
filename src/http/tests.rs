@@ -11106,4 +11106,5 @@ mod ai_decompose {
     }
 }
 
+mod briefings;
 mod task_priority;

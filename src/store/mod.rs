@@ -14,6 +14,7 @@
 
 pub mod ai_port;
 pub mod attention;
+pub mod briefings;
 pub mod data;
 pub mod packs;
 pub(crate) mod period_plans;
@@ -26,6 +27,7 @@ pub mod weekly_draft;
 
 pub use ai_port::{AiCallSummary, AiReader};
 pub use attention::{AttentionRow, WeekAttention};
+pub use briefings::{Briefing, BriefingItem};
 pub use packs::{five_life_systems, SeedArea};
 pub use repo::{
     AppliedProposal, ApplyOutcome, AutoReviewCreated, EventRow, OutboxRow, RejectOutcome,
