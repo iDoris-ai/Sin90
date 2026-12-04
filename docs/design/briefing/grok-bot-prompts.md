@@ -35,10 +35,10 @@
 
 每条输出这些字段：
 - title：中文标题，≤20 字
-- one_liner：一句话说清是什么、重点是什么，≤50 字，不铺垫、不评价
+- one_liner：一句话说清是什么、重点是什么，≤50 字，不铺垫、不评价。**必须以主语开头**（项目、产品、机构或人名），例如「LangGraph 1.2 新增……」，不要写成「新增……」——听的人看不到标题，只听得到这一句
 - detail：2–3 句补充，≤150 字
 - source_url：原文链接（https）
-- published_at：原文发布时间，ISO 8601，必须带时区（如 2026-12-03T21:10:00+08:00）
+- published_at：原文发布时间，ISO 8601，必须带时区（如 2026-12-03T21:10:00+08:00）。**必须落在本期窗口内**（前一天 08:00 到当天 08:00，北京时间）；窗口外的条目会被博客丢弃，不要收
 - tags：从这张固定表里选 1–3 个，不许自造：claude-code / codex / cursor / mcp / agent-skills / harness / coding-agent
 - confidence：verified（读过原文）或 reported（只看到转述）
 
@@ -71,10 +71,10 @@
 
 每条输出这些字段：
 - title：中文标题，≤20 字
-- one_liner：一句话说清是什么、重点是什么，≤50 字，不铺垫、不评价
+- one_liner：一句话说清是什么、重点是什么，≤50 字，不铺垫、不评价。**必须以主语开头**（项目、产品、机构或人名），例如「LangGraph 1.2 新增……」，不要写成「新增……」——听的人看不到标题，只听得到这一句
 - detail：2–3 句补充，≤150 字
 - source_url：原文链接（https）
-- published_at：原文发布时间，ISO 8601，必须带时区（如 2026-12-03T21:10:00+08:00）
+- published_at：原文发布时间，ISO 8601，必须带时区（如 2026-12-03T21:10:00+08:00）。**必须落在本期窗口内**（前一天 08:00 到当天 08:00，北京时间）；窗口外的条目会被博客丢弃，不要收
 - tags：从这张固定表里选 1–3 个，不许自造：mlx / apple-silicon / gguf / llama-cpp / ollama / quantization / lm-studio
 - confidence：verified（读过原文）或 reported（只看到转述）
 
@@ -107,10 +107,10 @@
 
 每条输出这些字段：
 - title：中文标题，≤20 字
-- one_liner：一句话说清是什么、重点是什么，≤50 字，不铺垫、不评价
+- one_liner：一句话说清是什么、重点是什么，≤50 字，不铺垫、不评价。**必须以主语开头**（项目、产品、机构或人名），例如「LangGraph 1.2 新增……」，不要写成「新增……」——听的人看不到标题，只听得到这一句
 - detail：2–3 句补充，≤150 字
 - source_url：原文链接（https）
-- published_at：原文发布时间，ISO 8601，必须带时区（如 2026-12-03T21:10:00+08:00）
+- published_at：原文发布时间，ISO 8601，必须带时区（如 2026-12-03T21:10:00+08:00）。**必须落在本期窗口内**（前一天 08:00 到当天 08:00，北京时间）；窗口外的条目会被博客丢弃，不要收
 - tags：从这张固定表里选 1–3 个，不许自造：agent-framework / agent-memory / multi-agent / agent-eval / agent-protocol
 - confidence：verified（读过原文）或 reported（只看到转述）
 
@@ -143,10 +143,10 @@
 
 每条输出这些字段：
 - title：中文标题，≤20 字
-- one_liner：一句话说清是什么、重点是什么，≤50 字，不铺垫、不评价
+- one_liner：一句话说清是什么、重点是什么，≤50 字，不铺垫、不评价。**必须以主语开头**（项目、产品、机构或人名），例如「LangGraph 1.2 新增……」，不要写成「新增……」——听的人看不到标题，只听得到这一句
 - detail：2–3 句补充，≤150 字
 - source_url：原文链接（https）
-- published_at：原文发布时间，ISO 8601，必须带时区（如 2026-12-03T21:10:00+08:00）
+- published_at：原文发布时间，ISO 8601，必须带时区（如 2026-12-03T21:10:00+08:00）。**必须落在本期窗口内**（前一天 08:00 到当天 08:00，北京时间）；窗口外的条目会被博客丢弃，不要收
 - tags：从这张固定表里选 1–3 个，不许自造：eip / client-release / ethresear-ch / acd / layer2 / account-abstraction
 - confidence：verified（读过原文）或 reported（只看到转述）
 
@@ -179,10 +179,10 @@
 
 每条输出这些字段：
 - title：中文标题，≤20 字
-- one_liner：一句话说清是什么、重点是什么，≤30 字，不铺垫、不评价
+- one_liner：一句话说清是什么、重点是什么，≤30 字，不铺垫、不评价。**必须以主语开头**（人名、国家、机构），不要省略主语——听的人看不到标题，只听得到这一句
 - detail：2–3 句补充，≤150 字
 - source_url：原文链接（https）
-- published_at：原文发布时间，ISO 8601，必须带时区（如 2026-12-03T21:10:00+08:00）
+- published_at：原文发布时间，ISO 8601，必须带时区（如 2026-12-03T21:10:00+08:00）。**必须落在本期窗口内**（前一天 08:00 到当天 08:00，北京时间）；窗口外的条目会被博客丢弃，不要收
 - tags：从这张固定表里选 1–3 个，不许自造：politics / economy / markets / central-bank / conflict / disaster / obituary / science / tech-industry
 - confidence：必须是 verified
 
@@ -200,6 +200,7 @@
 ## 检查清单（每个任务第一次跑完看一眼）
 
 1. 打开 `https://<站点>/briefing/latest.json`，能直接看到 JSON，不是网页。
-2. `published_at` 带时区；`tags` 都在表里；`one_liner` 没超字数。
+2. `published_at` 带时区且落在窗口内；`tags` 都在表里；`one_liner` 以主语开头、没超字数。
+   也可以看博客的 `https://blog.mushroom.cv/api/briefing.json`：`dropped` 字段会列出被丢掉的条目和原因。
 3. 世界要闻的条目都是 `verified`。
-4. 告诉我站点地址，我让博客把它加进源站列表。
+4. 新站点：告诉我地址，博客会把它写进自己的配置文件并重新部署（不用你去 Cloudflare 设环境变量）。
