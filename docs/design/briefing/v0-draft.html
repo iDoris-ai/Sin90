@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>耳机里的日报</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/*
+VOICE: 工程设计稿，结论先行，冷静、可执行
+IDEA: 电台的节目串联单（run sheet）——播报本身就是一档 5 分钟的节目
+PICTURE: 三个仓库的数据流图 + 5 分钟串联时间轴 + 两张界面草图
+COLOUR and TYPE: 白底墨黑，广播红作唯一强调；Noto Sans SC + IBM Plex Sans
+LAYOUT: 全宽色带分节，内容 1180px，图在前文在后
+*/
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#121214);--ink:light-dark(#141416,#ececef);--mute:light-dark(#5d5f66,#a4a6ad);--line:light-dark(#dedfe3,#33343a);--card:light-dark(#f6f6f7,#1b1c20);--red:light-dark(#c8262b,#ff5a5e);--tint:light-dark(#fdeced,#2a1617);--band:light-dark(#f2f2f4,#18191c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "IBM Plex Sans","Noto Sans SC",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,60px) max(5vw,16px)}
+.band.alt{background:var(--band)}
+.w{max-width:1180px;margin:0 auto}
+h1{font-size:clamp(30px,4.4vw,46px);line-height:1.08;margin:0 0 14px;text-wrap:balance;font-weight:700}
+h2{font-size:26px;line-height:1.2;margin:0 0 14px;text-wrap:balance}
+h3{font-size:17px;margin:22px 0 6px}
+p{max-width:72ch;margin:0 0 12px}
+.lede{font-size:18px;color:var(--mute);max-width:70ch}
+.nav{display:flex;gap:6px 18px;flex-wrap:wrap;font-size:14px;margin-top:18px}
+.nav a{color:var(--ink);text-decoration:none;border-bottom:1px solid var(--line)}
+.nav a:hover{border-color:var(--red)}
+html{scroll-padding-top:20px}
+figure{margin:24px 0 0}
+figcaption{font-size:14px;color:var(--mute);margin-top:8px;max-width:80ch}
+svg.d{width:100%;height:auto;display:block;color:var(--ink)}
+.grid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}
+.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
+@media(max-width:860px){.grid2,.grid3{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+.card h3{margin-top:0}
+.k{display:inline-block;font-size:13px;padding:1px 8px;border-radius:99px;background:var(--tint);color:var(--red);white-space:nowrap}
+ul{padding-left:20px;margin:6px 0 12px}li{margin:3px 0}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:9px 10px;border-bottom:1px solid var(--line)}
+th{font-size:14px;color:var(--mute);font-weight:600}
+code{font-size:14px;overflow-wrap:anywhere;background:var(--card);padding:0 4px;border-radius:4px}
+.note{font-size:14px;color:var(--mute)}
+/* run sheet */
+.sheet{display:flex;height:64px;border-radius:8px;overflow:hidden;border:1px solid var(--line);margin-top:16px}
+.sheet div{display:flex;flex-direction:column;justify-content:center;padding:0 8px;font-size:13px;line-height:1.25;border-right:1px solid var(--bg);overflow:hidden}
+.sheet b{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sheet span{white-space:nowrap;color:inherit;opacity:.8}
+.s1{background:var(--red);color:#fff}.s2{background:var(--tint);color:var(--ink)}.s3{background:var(--card);color:var(--ink)}
+.ticks{display:flex;justify-content:space-between;font-size:13px;color:var(--mute);margin-top:4px}
+/* mockups */
+.win{border:1px solid var(--line);border-radius:12px;background:var(--bg);box-shadow:0 10px 30px -18px rgba(0,0,0,.35);overflow:hidden}
+.bar{display:flex;align-items:center;gap:7px;padding:9px 12px;border-bottom:1px solid var(--line);background:var(--card);font-size:13px;color:var(--mute)}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--line)}
+.wb{padding:16px 18px}
+.lbl{font-size:13px;color:var(--mute);margin:14px 0 6px}
+.lbl:first-child{margin-top:0}
+.chips{display:flex;flex-wrap:wrap;gap:7px}
+.chip{font-size:14px;padding:4px 11px;border-radius:99px;border:1px solid var(--line)}
+.chip.on{border-color:var(--red);background:var(--tint);color:var(--red)}
+.ta{border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:14px;line-height:1.6;background:var(--card)}
+.btn{display:inline-block;font-size:14px;padding:6px 14px;border-radius:7px;border:1px solid var(--line);margin:10px 8px 0 0}
+.btn.p{background:var(--red);color:#fff;border-color:var(--red)}
+.rule{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 10px;align-items:start;padding:9px 0;border-bottom:1px solid var(--line);font-size:14px}
+.rule:last-child{border-bottom:0}
+.tag{font-size:12px;padding:1px 7px;border-radius:5px;white-space:nowrap}
+.tag.up{background:var(--tint);color:var(--red)}.tag.in{background:var(--card);border:1px solid var(--line)}.tag.out{background:var(--ink);color:var(--bg)}
+.src{grid-column:2;font-size:12px;color:var(--mute)}
+.ed{font-size:12px;color:var(--mute);white-space:nowrap}
+.row{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid var(--line);font-size:14px;flex-wrap:wrap}
+.row:last-child{border-bottom:0}
+.row em{font-style:normal;color:var(--mute)}
+.menu{font-size:14px}
+.menu div{padding:6px 14px}
+.menu .hd{color:var(--mute);font-size:13px}
+.menu .sep{border-top:1px solid var(--line);padding:0;margin:4px 0}
+.prog{height:4px;background:var(--line);border-radius:2px;margin:6px 14px 8px;overflow:hidden}
+.prog i{display:block;height:100%;width:46%;background:var(--red)}
+.ask{border-left:3px solid var(--red);padding:10px 14px;background:var(--tint);border-radius:0 8px 8px 0;margin:10px 0}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:6.5em;margin-inline-start:-7em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}.sheet span{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<section class="band">
+<div class="w">
+<h1>耳机里的日报：可以做，砖大多已经在三个仓库里</h1>
+<p class="lede">博客已经给 agent 开了查询接口，Sin90 已经规划了带 cron 的 Routine，Agent24 有调度器，AgentEar 已经能合成、播放、按键打断。缺的是中间一层：把偏好萃取成规则，按规则挑稿、写成 5 分钟口播稿，再交给 AgentEar 念。最大的技术风险不在取数据，在 TTS：5 分钟音频必须提前合成好，耳机一连上才能马上开口。</p>
+<div class="nav">
+<a href="#flow">数据流</a><a href="#ui">界面</a><a href="#rules">偏好规则</a><a href="#sheet">5 分钟串联单</a><a href="#repos">三仓库分工</a><a href="#compare">同类对比</a><a href="#risk">风险</a><a href="#phase">分期</a><a href="#decide">要你拍板</a>
+</div>
+
+<figure id="flow">
+<svg class="d" viewBox="0 0 1000 400" role="img" aria-label="博客经 Agent Feed 供稿，Agent24 和 Sin90 萃取偏好、按点成稿，AgentEar 预合成并在耳机连接时播放">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#d23a3e"/></marker></defs>
+<g fill="none" stroke="currentColor" stroke-width="1.3" opacity=".9">
+<rect x="10" y="60" width="190" height="270" rx="10"/>
+<rect x="260" y="20" width="430" height="350" rx="12" stroke-dasharray="5 4"/>
+<rect x="285" y="60" width="180" height="110" rx="8"/>
+<rect x="285" y="215" width="180" height="120" rx="8"/>
+<rect x="495" y="60" width="175" height="275" rx="8" stroke="#d23a3e" stroke-width="2"/>
+<rect x="750" y="60" width="180" height="275" rx="10"/>
+</g>
+<g font-size="13" fill="currentColor" font-family="Noto Sans SC,sans-serif">
+<text x="105" y="88" text-anchor="middle" font-weight="700" font-size="15">博客</text>
+<text x="105" y="108" text-anchor="middle" opacity=".7">blog.mushroom.cv</text>
+<text x="28" y="148">Grok bot 维护 topics</text>
+<text x="28" y="172">每日发布正文 + 摘要</text>
+<text x="28" y="212" font-weight="700">Agent Feed（已上线）</text>
+<text x="28" y="236">MCP list_recent</text>
+<text x="28" y="258">search_posts / get_post</text>
+<text x="28" y="280">/api/search 语义检索</text>
+<text x="475" y="44" text-anchor="middle" font-weight="700" font-size="15">Agent24（所有模型调用经 iDoris）</text>
+<text x="375" y="86" text-anchor="middle" font-weight="700">Sin90 设置页</text>
+<text x="300" y="112">关注领域 + 一段描述</text>
+<text x="300" y="134">→ 萃取出的规则卡</text>
+<text x="300" y="156">Routine：每天 08:30</text>
+<text x="375" y="240" text-anchor="middle" font-weight="700">内核调度器</text>
+<text x="300" y="266">到点投递 fired</text>
+<text x="300" y="288">收 AgentEar 事件</text>
+<text x="300" y="310">决定播不播</text>
+<text x="582" y="86" text-anchor="middle" font-weight="700" fill="#d23a3e">简报模块（新）</text>
+<text x="510" y="116">1 取稿：昨天以来</text>
+<text x="510" y="140">2 按规则打分排序</text>
+<text x="510" y="164">3 去掉已听过的</text>
+<text x="510" y="188">4 写口播稿 ≤1400 字</text>
+<text x="510" y="212">5 交给 AgentEar 预合成</text>
+<text x="510" y="246" opacity=".7">文稿和链接留在</text>
+<text x="510" y="268" opacity=".7">Sin90「今日简报」</text>
+<text x="840" y="88" text-anchor="middle" font-weight="700" font-size="15">AgentEar</text>
+<text x="768" y="122">女声 · 干练 · 1.15×</text>
+<text x="768" y="146">预合成，缓存 WAV</text>
+<text x="768" y="186">监听输出设备</text>
+<text x="768" y="208">蓝牙耳机连上 → 报事件</text>
+<text x="768" y="248">播放 ≤5 分钟</text>
+<text x="768" y="270">按录音键 = 停下并追问</text>
+<text x="768" y="310" opacity=".7">没连 Agent24：不播报</text>
+</g>
+<g stroke="currentColor" stroke-width="1.3" fill="none">
+<path d="M200 240H495" marker-end="url(#a)"/>
+<path d="M465 115H495" marker-end="url(#a)"/>
+<path d="M465 255H495" marker-end="url(#a)"/>
+<path d="M670 135H750" marker-end="url(#a)"/>
+</g>
+<path d="M750 200C720 200 720 300 465 300" stroke="#d23a3e" stroke-width="1.6" fill="none" stroke-dasharray="5 3" marker-end="url(#ar)"/>
+<path d="M670 230C700 230 720 255 750 255" stroke="#d23a3e" stroke-width="1.6" fill="none" marker-end="url(#ar)"/>
+<g font-size="12" fill="currentColor" font-family="Noto Sans SC,sans-serif">
+<text x="210" y="232">MCP 拉取</text>
+<text x="676" y="126">准备稿件</text>
+<text x="560" y="316" fill="#d23a3e">事件：耳机已连接</text>
+<text x="684" y="222" fill="#d23a3e">播放</text>
+</g>
+<g transform="translate(944 175)" fill="none" stroke="currentColor" stroke-width="2"><path d="M0 40V22a20 20 0 0 1 40 0v18"/><rect x="-4" y="34" width="12" height="22" rx="4"/><rect x="32" y="34" width="12" height="22" rx="4"/></g>
+</svg>
+<figcaption>红色是这次要新做的部分：简报模块、耳机事件和播放命令。灰线都是现有能力。AgentEar 只负责听和说（ADR-0008），所以「播不播、播什么」都由 Agent24 决定，AgentEar 只上报「耳机连上了」这个事实。</figcaption>
+</figure>
+</div>
+</section>
+
+<section class="band alt" id="ui">
+<div class="w">
+<h2>界面：设置在 Sin90，播报状态在 AgentEar 菜单栏</h2>
+<p>偏好设置只做一页，从上到下四步：选领域、写一段话、看萃取出来的规则、定播报方式。规则卡按 Sin90 的老规矩处理：AI 只提议，你点确认才生效。</p>
+<div class="grid2" style="margin-top:18px;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr)">
+<div class="win">
+<div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span>&nbsp;Sin90 · 设置 · 信息偏好</div>
+<div class="wb">
+<div class="lbl">1 关注领域（来自博客的专题和日更栏目）</div>
+<div class="chips" id="chips"></div>
+<div class="lbl">2 用一段话描述你想听什么、不想听什么</div>
+<div class="ta">我在做本地优先的语音助手和 Agent 框架，关心 Mac 上能跑的模型、MCP 和 agent harness 的新项目。以太坊只要协议层研究。不想听融资新闻和营销稿。</div>
+<span class="btn p">萃取偏好</span><span class="btn">从近 30 天收听记录补充</span>
+<div class="lbl">3 萃取出的规则（待你确认，点任意一条可改）</div>
+<div id="rulebox"></div>
+<span class="btn p">确认这 6 条</span><span class="btn">全部重新萃取</span>
+<div class="lbl">4 播报方式</div>
+<div id="opts"></div>
+<span class="btn">试听 30 秒</span><span class="btn">现在生成今天的</span>
+</div>
+</div>
+<div>
+<div class="win">
+<div class="bar">macOS 菜单栏 · AgentEar 播报中</div>
+<div class="menu">
+<div class="hd">今日简报 · 第 3 / 6 条</div>
+<div>Forma：Agent 三维建模先验几何</div>
+<div class="prog"><i></i></div>
+<div class="hd">2:14 / 4:48</div>
+<div class="sep"></div>
+<div>暂停</div><div>下一条</div><div>停止播报</div>
+<div class="sep"></div>
+<div>在 Sin90 里看文稿和链接</div>
+<div>这条不感兴趣（以后少推）</div>
+</div>
+</div>
+<div class="card" style="margin-top:18px">
+<h3>播报中的按键</h3>
+<ul>
+<li><b>单击右 Command</b>：停下播报、开始录音，问一句「第二条讲细一点」，交给 Agent24 助手回答。这沿用现在「按键先掐播放再开麦」的行为，不用新手势。</li>
+<li><b>说「继续播报」</b>：从下一条接着念。</li>
+<li><b>中途停掉的那条</b>记为「没听完」，不算负反馈；点了「不感兴趣」才降权。</li>
+</ul>
+<p class="note">菜单栏标题在播报时显示剩余时间，例如「2:34」，和现在的对话模式标记同一个位置。</p>
+</div>
+</div>
+</div>
+</div>
+</section>
+
+<section class="band" id="rules">
+<div class="w">
+<div class="grid2">
+<div>
+<h2>偏好规则：存成可读、可改的结构</h2>
+<p>萃取出的规则不是一段 embedding，也不是黑盒画像，是一张小表。每条规则带来源（哪个领域勾选、描述里哪句话、哪次反馈），这样用户能看懂为什么推给他，也能改。</p>
+<p>打分只用这张表：领域命中加分，关键词和语义近似（博客已有 <code>/api/search</code>）加分，排除规则一票否决，同一主题 7 天内听过的降权。模型只在两处用：萃取规则一次，写口播稿每天一次。</p>
+<p class="note">保存在 Sin90 自己的库里，不进博客、不进 AgentEar。收听反馈（停在哪、点了什么）也只在本机。</p>
+</div>
+<div class="card">
+<h3>存储形态（示意）</h3>
+<pre style="margin:0;font-size:13px;line-height:1.55;white-space:pre-wrap"><code>profile: v1
+domains: [ai-coding-agents, local-llm, agent, ethereum]
+rules:
+  - {kind: boost,   weight: 3, match: "本地 / Apple Silicon 可运行",
+     from: "描述：Mac 上能跑的模型"}
+  - {kind: boost,   weight: 2, match: "MCP、agent harness 新项目",
+     from: "描述 + 领域：AI 编程 Agent"}
+  - {kind: include, scope: ethereum, match: "协议层、EIP、客户端",
+     from: "描述：只要协议层研究"}
+  - {kind: exclude, match: "融资、营销稿", from: "描述"}
+  - {kind: style,   value: "先说是什么，再说对我有什么用；不念链接"}
+  - {kind: length,  max_items: 6, flash_items: 3}
+confirmed_at: 2026-12-04T09:12+07:00</code></pre>
+</div>
+</div>
+</div>
+</section>
+
+<section class="band alt" id="sheet">
+<div class="w">
+<h2>5 分钟串联单：先总览，再细讲，最后快讯</h2>
+<p>中文播报偏快时约每分钟 280–300 字，按 1.15× 语速算，5 分钟稿子上限定在约 1400 字。这是估算，要用真实合成的音频量一次再定。条数不够时宁可短，不凑满 5 分钟。</p>
+<div class="sheet" id="sh"></div>
+<div class="ticks"><span>0:00</span><span>1:00</span><span>2:00</span><span>3:00</span><span>4:00</span><span>5:00</span></div>
+<div class="grid3" style="margin-top:22px">
+<div class="card"><h3>开场 20 秒</h3><p>日期、今天几条、一句话说最值得听的那条。听到这里摘下耳机也有收获。</p></div>
+<div class="card"><h3>正文每条 35–40 秒</h3><p>是什么、和你关心的哪条规则相关、一个具体事实。博客文章里「我们实测了什么」这类句子优先保留，营销说法去掉。</p></div>
+<div class="card"><h3>收尾 15 秒</h3><p>「链接和全文在 Sin90 今日简报里。」口播里不念 URL 和英文长名的拼写。</p></div>
+</div>
+</div>
+</section>
+
+<section class="band" id="repos">
+<div class="w">
+<h2>三个仓库各改什么</h2>
+<table class="stack">
+<thead><tr><th>仓库</th><th>已经有的</th><th>要新做的</th><th>不该做的</th></tr></thead>
+<tbody id="repo"></tbody>
+</table>
+<p class="note" style="margin-top:10px">接口名字都是建议，具体要和 Agent24 一起定。AgentEar 现在附着协议里已有 <code>_a24/command/invoke</code>（speak / stop）和 <code>agentear.event/1</code> 事件，新命令照这两条的形状加。</p>
+</div>
+</section>
+
+<section class="band alt" id="compare">
+<div class="w">
+<h2>同类产品：主动推送大家都在做，可改的规则几乎没人做</h2>
+<table class="stack">
+<thead><tr><th>产品</th><th>形态</th><th>偏好从哪来</th><th>值得借鉴</th><th>我们的不同</th></tr></thead>
+<tbody id="cmp"></tbody>
+</table>
+<p class="note" style="margin-top:10px">以上是我知识范围内的情况，这次没有联网核对各产品的最新状态和地区可用性。要写进对外材料前需要复核。</p>
+</div>
+</section>
+
+<section class="band" id="risk">
+<div class="w">
+<h2>风险和我的建议</h2>
+<div class="grid2" id="risks"></div>
+</div>
+</section>
+
+<section class="band alt" id="phase">
+<div class="w">
+<h2>分期：先手动能听，再定时，最后接耳机</h2>
+<table class="stack">
+<thead><tr><th>阶段</th><th>做什么</th><th>验收</th></tr></thead>
+<tbody id="ph"></tbody>
+</table>
+</div>
+</section>
+
+<section class="band" id="decide">
+<div class="w">
+<h2>需要你拍板的四件事</h2>
+<div id="qs"></div>
+<p class="note" style="margin-top:16px">这一页只是设计，三个仓库都还没动。你拍板后，我按分期拆成各仓库的 PR，每个 PR 照旧走 PR-Daemon 评审。</p>
+</div>
+</section>
+
+<script>
+{
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const $=id=>document.getElementById(id);
+const chips=[['AI 编程 Agent',1],['本地大模型',1],['AI 视频生成',0],['以太坊研究',1],['Agent 开发',1],['AI 羊毛与鸡蛋',0],['专题研究',0]];
+$('chips').innerHTML=chips.map(([t,on])=>`<span class="chip${on?' on':''}">${esc(t)}</span>`).join('');
+const rules=[['up','优先 ★★★','本地 / Apple Silicon 能跑的模型和工具','描述：「Mac 上能跑的模型」'],['up','优先 ★★','MCP、agent harness 的新开源项目','描述 + 领域：AI 编程 Agent'],['in','包含','以太坊：只要协议层、EIP、客户端','描述：「只要协议层研究」'],['out','排除','融资新闻、营销稿','描述：「不想听」'],['in','风格','先说是什么，再说对你有什么用；不念链接','默认'],['in','长度','正文 6 条，快讯 3 条','默认，可改']];
+$('rulebox').innerHTML=rules.map(([c,k,t,s])=>`<div class="rule"><span class="tag ${c}">${esc(k)}</span><span>${esc(t)}</span><span class="ed">编辑 · 删除</span><span class="src">来源：${esc(s)}</span></div>`).join('');
+const opts=[['定时','每个工作日 08:30'],['耳机触发','连上蓝牙耳机且有没听过的新内容，08:00–22:00'],['语音','说「播报新闻」'],['声音','女声 · 干练'],['语速','1.15×'],['时长','5 分钟以内，只播当天和昨天']];
+$('opts').innerHTML=opts.map(([a,b])=>`<div class="row"><span>${esc(a)}</span><em>${esc(b)}</em></div>`).join('');
+const sh=[['s1',20,'开场','0:00'],['s2',40,'正文 1','0:20'],['s2',40,'正文 2','1:00'],['s2',40,'正文 3','1:40'],['s2',35,'正文 4','2:20'],['s2',35,'正文 5','2:55'],['s2',35,'正文 6','3:30'],['s3',45,'快讯 3 条','4:05'],['s1',15,'收尾','4:50']];
+$('sh').innerHTML=sh.map(([c,w,t,s])=>`<div class="${c}" style="flex:${w} 1 0"><b>${esc(t)}</b><span>${esc(s)}</span></div>`).join('');
+const repo=[
+['博客（MushroomDAO/blog）','Agent Feed：MCP 的 list_recent、search_posts、get_post；/api/search 语义检索；每篇有中英标题、摘要、tags、category','list_recent 加 since 和 category 过滤，或加一个 daily_digest 工具，一次返回某天的稿件；约定日报每天几点前发完；Grok bot 的 tags 和 category 用固定词表','不给每个用户做个性化。博客只供稿，挑稿在用户自己的 Agent24 里做'],
+['Agent24 + Sin90','iDoris 模型通道、内核调度器（至少一次投递，带 fire_id）、Sin90 的 Routine 与 cron（M3 已规划）、提议需确认的规矩','Sin90：偏好档案实体、萃取规则（提议→确认）、Routine 类型 briefing、今日简报页；简报模块：取稿、打分、去重、写稿；处理耳机事件，决定播不播','不直接碰音频设备，不自己合成语音'],
+['AgentEar','VoxCPM2 合成、女声参考音频、语气四档、句子级流水线、按键打断、附着协议的 speak 和事件','新增语气「干练」（Rust 和 Python 两张表要一起改，有测试钉着）；语速；长稿预合成并缓存；播报状态显示在菜单栏；上报「蓝牙耳机已连接」事件；录音或对话时不开播','不决定播什么，不存偏好，不自己去博客取稿。没附着 Agent24 时不播报，独立版行为不变']];
+$('repo').innerHTML=repo.map(r=>`<tr>${r.map((c,i)=>`<td>${i?esc(c):'<b>'+esc(c)+'</b>'}</td>`).join('')}</tr>`).join('');
+const cmp=[
+['ChatGPT Pulse','每天早上一组文字卡片','聊天记录、记忆、连接的日历邮箱','每天一次、有限条数，看完就完；对每张卡点赞点踩','它是文字，偏好是黑盒；我们是音频，规则可读可改'],
+['Google Daily Listen','约 5 分钟的个性化音频概览','搜索和 Discover 的浏览记录','5 分钟这个长度；音频配文字稿和链接','它从行为猜兴趣；我们以用户写的一段话为主、行为为辅'],
+['Huxe','个性化音频简报，可插话追问','邮件、日历、关注的话题','播报中可以打断提问','我们用现有的按键打断，追问交给 Agent24 助手，全本地'],
+['Feedly Leo','RSS 阅读器里的 AI 筛选','用户写的主题、关键词规则加示例训练','规则显式、可编辑、能看到为什么命中','它不播报；我们把它这种显式规则搬到语音里'],
+['Alexa 新闻快报','智能音箱上按源轮播','用户手选新闻源','开口即播、零等待','它不做内容级个性化；我们按条打分'],
+['AirPods 播报通知','戴上耳机自动念通知','按 App 开关','「耳机连上」当触发器的先例','我们只在有新内容时播，且有时段和频率限制']];
+$('cmp').innerHTML=cmp.map(r=>`<tr>${r.map((c,i)=>`<td>${i?esc(c):'<b>'+esc(c)+'</b>'}</td>`).join('')}</tr>`).join('');
+const risks=[
+['TTS 合成太慢，必须预合成','现在 VoxCPM2 每句至少约 2.4 秒固定开销，5 分钟稿子大约六七十句，现场合成要等好几分钟。建议在日报发布后、定时点前合成好，存成 WAV（约 10–30 MB 一天，看格式），耳机一连就能播。代价是合成时 TTS 边车要占约 2.4 GB 内存几分钟，播完收掉。'],
+['语速参数没有核实','我没确认 VoxCPM2 有没有直接的语速参数。没有的话，退路是合成后做不变调的时间拉伸，要实测 1.1–1.2× 的音质，听起来不像快放才算过关。「干练」靠新语气描述加正文写短句，只改参数不够。'],
+['耳机触发会太频繁','耳机一天会断连好几次。建议只在「有没听过的新内容，且距离上次播报超过 3 小时，且在 08:00–22:00」时播，正在录音、对话或开会占用麦克风时不播。规则放在 Agent24，AgentEar 只报事实。'],
+['越过 AgentEar 的边界','ADR-0008 定了 AgentEar 只做听和说。取稿、打分、写稿、存偏好都放 Agent24，这样 AgentEar 不会背一个新闻客户端。也沿用你上次定的：没连 Agent24 时 AgentEar 一切照旧，不播报。'],
+['内容源单一','v1 只接 mushroom 博客，它已经有为 agent 准备的接口，内容也由 Grok bot 核过一遍。以后加别的源，优先接同样有 MCP 或 RSS 的站点，不做 HTML 抓取：抓网页又慢又脆，还牵扯版权。'],
+['口播稿里的错误','写稿是模型做的，可能把博客里「作者声称」改写成「实测」。提示词要求保留原文的限定语，每条带原文链接进 Sin90 今日简报，方便你核对。']];
+$('risks').innerHTML=risks.map(([h,t])=>`<div class="card"><h3>${esc(h)}</h3><p>${esc(t)}</p></div>`).join('');
+const ph=[
+['P0 手动能听','Sin90 加「现在生成今天的简报」按钮；用默认偏好取稿写稿；交给 AgentEar 的 speak 逐句念（先不预合成）','点一下，几分钟内耳机里听到一份 5 分钟以内、内容来自当天博客的播报'],
+['P1 偏好萃取','领域勾选 + 一段话 → 规则卡 → 确认后保存；打分用规则；新增语气「干练」和语速','同一天的稿子，换一段描述后排序和入选明显不同；规则卡每条能说出来源'],
+['P2 定时 + 预合成','Routine briefing 接内核调度器；发布后预合成缓存；菜单栏显示播报状态和进度','连续 5 个工作日 08:30 准时开播，从触发到出声 1 秒以内'],
+['P3 耳机触发','AgentEar 上报输出设备变化；Agent24 按频率和时段规则决定播不播','连接耳机 10 次里，有新内容时都播、没新内容时都不播，录音时不播'],
+['P4 反馈学习','「不感兴趣」降权；停听位置统计；每周提议一次规则调整','提议以规则卡出现，你确认才改，不偷偷改偏好']];
+$('ph').innerHTML=ph.map(r=>`<tr>${r.map((c,i)=>`<td>${i?esc(c):'<b>'+esc(c)+'</b>'}</td>`).join('')}</tr>`).join('');
+const qs=[
+['偏好和播报放 Sin90，还是单开一个领域 OS？','建议：设置页和 Routine 放 Sin90。关注领域和 Sin90 的 Direction 很像，定时播报就是一种 Routine。取稿和写稿做成 Agent24 的能力模块，以后别的地方也能用。'],
+['预合成还是现场合成？','建议预合成。不然耳机连上要等几分钟才出声，这个功能就不成立。'],
+['耳机连上多久播一次？','建议：有没听过的新内容、距上次超过 3 小时、在 08:00–22:00 之间。另一种更简单：每天只在第一次连耳机时播。'],
+['v1 只接 mushroom 博客，还是一开始就能填任意 URL？','建议 v1 只接博客的 Agent Feed，界面上先不放「加 URL」。任意网站要做抓取和清洗，工作量和风险都是另一个量级。']];
+$('qs').innerHTML=qs.map(([q,a],i)=>`<div class="ask"><b>${i+1}. ${esc(q)}</b><br>${esc(a)}</div>`).join('');
+}
+</script>
+</body>
+</html>
