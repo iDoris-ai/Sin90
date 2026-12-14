@@ -31,6 +31,7 @@ mod briefings;
 mod data;
 mod period_plans;
 mod progress;
+mod reminders;
 mod review_settings;
 pub mod state;
 mod task_loop;
@@ -240,7 +241,13 @@ pub fn router(state: Sin90State, mounted: bool) -> axum::Router {
         // in both standalone and mounted mode.
         .route("/briefings/generate", post(briefings::generate))
         .route("/briefings/today", get(briefings::today))
-        .route("/briefings/heard", post(briefings::heard));
+        .route("/briefings/heard", post(briefings::heard))
+        // 定时提醒：写操作与 Routine 写路由同档（human key）；列表是纯读。
+        .route("/reminders", post(reminders::create).get(reminders::list))
+        .route(
+            "/reminders/{id}",
+            patch(reminders::update).delete(reminders::delete),
+        );
     if mounted {
         r = r.route("/_a24/scheduler/fired", post(scheduler_fired));
     }
@@ -1471,6 +1478,23 @@ async fn scheduler_fired(
             "invalid_request",
             "scheduled_for and fired_at must be fixed-width ISO-8601 (YYYY-MM-DDThh:mm:ssZ)",
         );
+    }
+
+    // 提醒的 key 是 `reminder.<id>`，与 Routine 的 `routine.<id>` 不相交；
+    // 其余 key 一律走下面原有的 Routine 路径。
+    if req
+        .key
+        .starts_with(crate::store::reminders::REMINDER_KEY_PREFIX)
+    {
+        return reminders::fired(
+            &state,
+            &fire_id,
+            &req.key,
+            &req.scheduled_for,
+            &req.fired_at,
+            req.trigger,
+        )
+        .await;
     }
 
     match state
