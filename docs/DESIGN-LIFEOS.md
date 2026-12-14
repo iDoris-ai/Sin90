@@ -133,7 +133,7 @@ manifest 的 `impl_kind: out_of_process_provider` 必须**同时**带 `spawn: {c
 | 6 | Rhythm 细分 `Routine` | **采纳** | 现有 `Rhythm` 只表达"Direction 间的注意力配额"（`Vec<Alloc>`），表达不了"每周 3 次 ×30 分钟"。`Routine` 是重复发生的执行模板，与 Rhythm 正交，不是它的子类；触发规则是 `cron` + `tz`（IANA 时区名，缺省 `UTC`——cron 本身不含时区，DST 边界必须显式）。M3。 |
 | 7 | Rhythm 细分 `ScheduleBlock` | **已满足** | 内核已有，含状态机与三条路由。 |
 | 8 | Rhythm 细分 `ReviewCycle` | **拒绝** | 复盘周期 = `Routine{kind: review}` + 已有的 `Review` 实体。第三个对象没有新增表达力。 |
-| 9 | Rhythm 细分 `Reminder` | **拒绝** | 提醒是内核 `agent24-scheduler` 的职责。Sin90 只在 `Routine` 上声明触发规则（cron 表达式），经 `sin90_outbox` 幂等对账落到内核。自建 Reminder 实体 = 重写内核已有的调度器。 |
+| 9 | Rhythm 细分 `Reminder` | **拒绝** | 提醒是内核 `agent24-scheduler` 的职责。Sin90 只在 `Routine` 上声明触发规则（cron 表达式），经 `sin90_outbox` 幂等对账落到内核。自建 Reminder 实体 = 重写内核已有的调度器。 **2026-12-14 修订**（作者要求「到点会响的提醒」）：Sin90 增加 `sin90_reminders`，只存提醒内容和触发规则，调度仍经 `sin90_outbox` 落到内核，到点发 `reminder.due`；没有自建调度器，拒绝的理由仍然成立。 |
 | 10 | Proposal 语义收紧（AI 不直接改状态） | **已满足（但有一处名不副实，见下）** | `sin90_proposals` + CAS 幂等 + 纯函数 validate + 单事务 apply 全都在。语义不改，只随新实体扩 `Sin90Op` 变体。 |
 | 11 | Hybrid SQLite/Markdown 存储 | **改造 → T4.2.1 已实现** | 采纳"SQLite 是 operational source of truth"，但收紧 Markdown 的角色：**单向、由行持有指针**（`reviews.body_ref` 指向文件），不做双写、不做双向同步。双向同步是这类系统最大的坑，且没有任何一条 M0-M4 的需求要它。M0 不引入 Markdown。`body_ref` 是**相对 `data_dir` 的路径**（`reviews/<kind>/<period>.md`，见 §4.2），`POST /reviews/{id}/finalize` 时原子写（同目录临时文件 + fsync + rename），先写文件、后提交 DB 事务；`GET /reviews*` 永远读 `body` 列，从不读文件（迁移 `0008_review_body_ref.sql`）。 |
 | 12 | 补 Event Log 抽象 | **已满足** | `sin90_events` append-only + 自包含 payload + 水位保证增量==全量重建，且有测试。**硬约束延续**：新增的 Area/Routine 必须同样产事件，重构不得退化成只存快照。 |
