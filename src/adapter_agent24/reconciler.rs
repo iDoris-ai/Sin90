@@ -217,10 +217,13 @@ struct UpsertDesired {
     enabled: bool,
 }
 
+/// `{cron, tz}` (a Routine, or a repeating Reminder) or `{at}` (a one-shot
+/// Reminder, `store::reminders`).
 #[derive(Debug, Deserialize)]
-struct UpsertSpec {
-    cron: String,
-    tz: String,
+#[serde(untagged)]
+enum UpsertSpec {
+    Cron { cron: String, tz: String },
+    At { at: String },
 }
 
 /// `scheduler.delete` outbox row's `desired` column
@@ -511,9 +514,12 @@ async fn apply_one(
         "scheduler.upsert" => match parse_desired::<UpsertDesired>(row) {
             Ok(desired) => match &clients.scheduler {
                 Some(scheduler) => {
-                    let spec = ModuleSpec::Cron {
-                        expr: desired.spec.cron,
-                        tz: Some(desired.spec.tz),
+                    let spec = match desired.spec {
+                        UpsertSpec::Cron { cron, tz } => ModuleSpec::Cron {
+                            expr: cron,
+                            tz: Some(tz),
+                        },
+                        UpsertSpec::At { at } => ModuleSpec::At { ts: at },
                     };
                     scheduler
                         .upsert(&desired.key, &spec, desired.enabled, None, None)
@@ -952,6 +958,9 @@ pub async fn reconcile_full(
                     .outbox_enqueue_delete_for_orphan(&routine_id, key)
                     .await?;
             }
+            // Reminders (`store::reminders`) own the `reminder.<id>` keys;
+            // this Routine pass neither corrects nor deletes them.
+            None if key.starts_with(crate::store::reminders::REMINDER_KEY_PREFIX) => {}
             None => {
                 tracing::warn!(
                     key = %key,
@@ -3765,5 +3774,105 @@ mod tests {
             normalize_cron("0 7 * * MON,WED,FRI")
         );
         assert_eq!(normalize_cron("0 7 * * MON,WED,FRI"), "0 7 * * MON,WED,FRI");
+    }
+
+    // ----- 定时提醒（store::reminders）----------------------------------------
+
+    fn new_reminder(
+        repeat: crate::store::ReminderRepeat,
+        tz: Option<&str>,
+    ) -> crate::store::NewReminder {
+        crate::store::NewReminder {
+            title: "交房租".into(),
+            note: None,
+            task_id: None,
+            repeat,
+            at: "2026-12-15T10:00:00+08:00".into(),
+            tz: tz.map(str::to_string),
+        }
+    }
+
+    /// 一次性提醒的 outbox 行落到内核时是 `at` 规格，周期性的是 `cron` + tz；
+    /// key 都是合法的 `reminder.<id 小写>`。
+    #[tokio::test]
+    async fn reconcile_reminder_rows_land_as_at_and_cron_specs() {
+        let store = Sin90Store::open_memory().await.unwrap();
+        let (scheduler, mut peer) = scheduler_and_peer().await;
+        let once = store
+            .create_reminder(&new_reminder(crate::store::ReminderRepeat::None, None))
+            .await
+            .unwrap();
+        let monthly = store
+            .create_reminder(&new_reminder(
+                crate::store::ReminderRepeat::Monthly,
+                Some("Asia/Shanghai"),
+            ))
+            .await
+            .unwrap();
+
+        let drain = tokio::spawn(async move {
+            drain_pending_before(&store, &only_scheduler(scheduler), "2099-01-01T00:00:00Z")
+                .await
+                .unwrap();
+            store
+        });
+        let mut specs = HashMap::new();
+        for _ in 0..2 {
+            let req = read_request(&mut peer).await;
+            assert_eq!(req["method"], "_a24/scheduler/upsert");
+            let key = req["params"]["key"].as_str().unwrap().to_string();
+            assert!(is_valid_kernel_key(&key), "{key}");
+            assert_eq!(req["params"]["enabled"], true);
+            let spec = req["params"]["spec"].clone();
+            respond(
+                &mut peer,
+                &req,
+                json!({"outcome": "created", "schedule": {
+                    "key": key, "spec": spec, "enabled": true, "label": key,
+                    "user_suspended": false, "system_disabled_reason": null,
+                    "next_run_at": null, "last_fire": {"tick": null, "run_now": null},
+                }}),
+            )
+            .await;
+            specs.insert(key, spec);
+        }
+        let store = drain.await.unwrap();
+
+        assert_eq!(
+            specs[&format!("reminder.{}", once.id.to_ascii_lowercase())],
+            json!({"type": "at", "ts": "2026-12-15T02:00:00Z"})
+        );
+        assert_eq!(
+            specs[&format!("reminder.{}", monthly.id.to_ascii_lowercase())],
+            json!({"type": "cron", "expr": "0 10 15 * *", "tz": "Asia/Shanghai"})
+        );
+        for id in [&once.id, &monthly.id] {
+            let rows = test_hooks::outbox_rows_for(&store, &format!("reminder:{id}"))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, "done");
+        }
+    }
+
+    /// 全量对账只管 Routine：内核里的 `reminder.*` key 既不删也不改。
+    #[tokio::test]
+    async fn reconcile_full_leaves_reminder_keys_alone() {
+        let store = Sin90Store::open_memory().await.unwrap();
+        let (scheduler, mut peer) = scheduler_and_peer().await;
+        let run = tokio::spawn(async move {
+            reconcile_once(&store, &only_scheduler(scheduler))
+                .await
+                .unwrap();
+        });
+        let fake = FakeKernel::default()
+            .with(
+                "reminder.01abc",
+                FakeSchedule::new("0 10 15 * *", "Asia/Shanghai", true),
+            )
+            .drive(&mut peer, 1) // list only — no delete follows
+            .await;
+        run.await.unwrap();
+        assert!(fake.schedules.contains_key("reminder.01abc"));
     }
 }

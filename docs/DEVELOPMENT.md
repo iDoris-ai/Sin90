@@ -54,6 +54,23 @@ L1 编辑接口（直写需人类 actor key）：
 - `POST /schedule-blocks` 可传 `routine_id`（例行须存在且未 retired）；带 `routine_id` 的块完成后计入周草稿的 `routines[].completed`。例行 fire 不建块。review 例行保留创建复盘草稿的行为。
 - `block.transitioned` 携带 `routine_id`；周草稿按完成事件所在周统计关联时间块数量，包括此前周触发的例行。Area 归属取最新的方向创建或更新事件。
 
+定时提醒（Reminder，直写需人类 actor key；列表是纯读）：
+
+| 路由 | 请求 | 响应 |
+|---|---|---|
+| `POST /reminders` | `{title, note?, task_id?, repeat, at, tz?}` | 201，提醒对象 |
+| `GET /reminders` | 默认只列 `active`；`?status=all` 列全部，`?status=done\|cancelled` 只列该状态 | `{"reminders": [...]}`，按 `at` 的时刻升序 |
+| `PATCH /reminders/{id}` | `title` / `note` / `repeat` / `at` / `tz` / `status`（只接受 `cancelled`、`active`）；`note`、`tz` 传 `null` 表示清空 | 200，改后的提醒对象 |
+| `DELETE /reminders/{id}` | 无 | 200，`{"deleted": true, "id": "..."}` |
+
+- 提醒对象：`{id, title, note, task_id, repeat, at, tz, cron, status, last_fired_at, created_at, updated_at}`。`repeat` 是 `none|daily|weekly|monthly`，`status` 是 `active|done|cancelled`。
+- `title` 去空白后 1–200 字符；`note` 最多 2000 字符；`at` 是带时区偏移的 RFC 3339；周期性提醒必须带 IANA `tz`。校验失败返回 400 `invalid_request`。
+- `cron` 由服务端按 `at` 在 `tz` 下的本地时间推出：daily `M H * * *`、weekly `M H * * MON`（星期写英文名）、monthly `M H D * *`；`none` 没有 cron。
+- 调度与 Routine 走同一条通路：写操作在同一事务里写 `sin90_outbox`，对账器落到内核调度器。schedule key 是 `reminder.<id 小写>`；一次性用内核的 `at` 规格，周期性用 `cron` + `tz`。
+- 到点：内核回调 `POST /_a24/scheduler/fired`，Sin90 按 `fire_id` 去重记回执、更新 `last_fired_at`，一次性的置为 `done`，然后发事件 `reminder.due`：
+  `{"reminder_id", "title", "note"（可为 null）, "repeat", "scheduled_for", "fired_at", "fire_id"}`。非 `active` 的提醒到点不发事件。
+- 写操作另外镜像 `reminder.created` / `reminder.updated` / `reminder.deleted`。
+
 ### 4. 自己的存储
 
 Sin90 不用内核记忆，数据在自己的 `data_dir`。**这是一个降低耦合的选择，不是将就** —— 它让 Sin90 整条绕开 ME-3d（内核记忆回调，全 ME-3 里最难的一刀）。
