@@ -30,6 +30,7 @@ mod ai_summarize;
 mod briefings;
 mod data;
 mod period_plans;
+mod player;
 mod progress;
 mod reminders;
 mod review_settings;
@@ -247,7 +248,15 @@ pub fn router(state: Sin90State, mounted: bool) -> axum::Router {
         .route(
             "/reminders/{id}",
             patch(reminders::update).delete(reminders::delete),
-        );
+        )
+        // Local mp3 player. Ungated: the desktop
+        // calls these directly and the contract does not send an actor key.
+        .route("/player", get(player::get))
+        .route("/player/library", post(player::library))
+        .route("/player/play", post(player::play))
+        .route("/player/pause", post(player::pause))
+        .route("/player/next", post(player::next))
+        .route("/player/mode", post(player::mode));
     if mounted {
         r = r.route("/_a24/scheduler/fired", post(scheduler_fired));
     }

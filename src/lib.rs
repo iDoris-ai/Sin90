@@ -43,4 +43,6 @@ pub mod adapter_agent24;
 pub mod ai;
 pub mod core;
 pub mod http;
+/// Local mp3 player. Depends on nothing in `store` or `adapter_agent24`.
+pub mod player;
 pub mod store;

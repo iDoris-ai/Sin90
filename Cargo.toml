@@ -60,6 +60,13 @@ agent24-os-sdk = { git = "https://github.com/iDoris-ai/Agent24", tag = "agent24-
 # `agent24-os-proto` build (one copy in the dependency graph, not two).
 agent24-os-proto = { git = "https://github.com/iDoris-ai/Agent24", tag = "agent24-os-sdk-v0.2.0" }
 
+# MP3 playback is macOS-only. rodio → cpal needs the ALSA headers on Linux,
+# and this player does not open a device there. `playback` opens the OS
+# device; `symphonia-mp3` is the only decoder. rodio 0.23 renamed
+# `OutputStream` to `MixerDeviceSink`.
+[target.'cfg(target_os = "macos")'.dependencies]
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3"] }
+
 [features]
 test-hooks = []
 # T5.1.2 (DESIGN-LIFEOS.md §11.3.2 / §2 #26): swaps `ai::ports::MANIFEST_YAML`'s
