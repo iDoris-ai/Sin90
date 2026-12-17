@@ -6,7 +6,7 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -32,7 +32,14 @@ pub(super) async fn get(State(state): State<Sin90State>) -> Response {
     Json(state.player.snapshot()).into_response()
 }
 
-pub(super) async fn library(State(state): State<Sin90State>, body: Bytes) -> Response {
+pub(super) async fn library(
+    State(state): State<Sin90State>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = require_json(&headers) {
+        return response;
+    }
     let req: LibraryBody = match parse(&body, "player library") {
         Ok(req) => req,
         Err(response) => return response,
@@ -63,12 +70,38 @@ pub(super) async fn next(State(state): State<Sin90State>) -> Response {
     Json(state.player.next()).into_response()
 }
 
-pub(super) async fn mode(State(state): State<Sin90State>, body: Bytes) -> Response {
+pub(super) async fn mode(
+    State(state): State<Sin90State>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = require_json(&headers) {
+        return response;
+    }
     let req: ModeBody = match parse(&body, "player mode") {
         Ok(req) => req,
         Err(response) => return response,
     };
     Json(state.player.set_mode(req.mode)).into_response()
+}
+
+/// Standalone pages can post a JSON body as `text/plain`. Player routes that
+/// read a body only accept `application/json`.
+fn require_json(headers: &HeaderMap) -> Option<Response> {
+    let json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    if json {
+        None
+    } else {
+        Some(error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "content-type must be application/json",
+        ))
+    }
 }
 
 fn library_error(err: CommandError) -> Response {
@@ -164,6 +197,21 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let body = json_of(response).await;
         assert_eq!(body["error"]["code"], "dir_unreadable");
+    }
+
+    #[tokio::test]
+    async fn a_non_json_content_type_is_415() {
+        let app = app().await;
+        let request = Request::builder()
+            .method("POST")
+            .uri("/player/library")
+            .header("content-type", "text/plain")
+            .body(Body::from(r#"{"dir":"/tmp/music"}"#))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let body = json_of(response).await;
+        assert_eq!(body["error"]["code"], "unsupported_media_type");
     }
 
     #[tokio::test]

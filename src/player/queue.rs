@@ -45,7 +45,8 @@ pub(super) fn scan(dir: &Path) -> Result<Vec<Track>, ScanError> {
     }
     let mut tracks = Vec::new();
     let mut seen = HashSet::new();
-    walk(dir, &mut tracks, &mut seen).map_err(|err| ScanError::Unreadable(err.to_string()))?;
+    walk(dir, &mut tracks, &mut seen, true)
+        .map_err(|err| ScanError::Unreadable(err.to_string()))?;
     if tracks.is_empty() {
         return Err(ScanError::NoTracks);
     }
@@ -53,17 +54,56 @@ pub(super) fn scan(dir: &Path) -> Result<Vec<Track>, ScanError> {
     Ok(tracks)
 }
 
-fn walk(dir: &Path, out: &mut Vec<Track>, seen: &mut HashSet<PathBuf>) -> std::io::Result<()> {
-    let canonical = dir.canonicalize()?;
+/// `root` is the directory the caller asked to scan. Only that directory's
+/// own `canonicalize` / `read_dir` failure is returned. A bad entry underneath
+/// (dangling symlink, unreadable subdirectory) is skipped.
+fn walk(
+    dir: &Path,
+    out: &mut Vec<Track>,
+    seen: &mut HashSet<PathBuf>,
+    root: bool,
+) -> std::io::Result<()> {
+    let canonical = match dir.canonicalize() {
+        Ok(path) => path,
+        Err(err) => {
+            if root {
+                return Err(err);
+            }
+            tracing::debug!(%err, path = %dir.display(), "sin90 player: skipping unreadable directory");
+            return Ok(());
+        }
+    };
     if !seen.insert(canonical) {
         return Ok(());
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            if root {
+                return Err(err);
+            }
+            tracing::debug!(%err, path = %dir.display(), "sin90 player: skipping unreadable directory");
+            return Ok(());
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::debug!(%err, path = %dir.display(), "sin90 player: skipping directory entry");
+                continue;
+            }
+        };
         let path = entry.path();
-        let meta = fs::metadata(&path)?;
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                tracing::debug!(%err, path = %path.display(), "sin90 player: skipping unreadable entry");
+                continue;
+            }
+        };
         if meta.is_dir() {
-            walk(&path, out, seen)?;
+            walk(&path, out, seen, false)?;
         } else if meta.is_file() && is_mp3(&path) {
             let name = path
                 .file_name()
@@ -155,6 +195,20 @@ mod tests {
                 PathBuf::from("nested/c.mp3"),
             ]
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_skips_a_dangling_symlink() {
+        let root = std::env::temp_dir().join(format!("sin90-dangling-{}", crate::core::ulid()));
+        fs::create_dir_all(&root).unwrap();
+        touch(&root.join("a.mp3"));
+        std::os::unix::fs::symlink(root.join("missing-target.mp3"), root.join("dangling.mp3"))
+            .unwrap();
+
+        let tracks = scan(&root).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].name, "a.mp3");
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -123,7 +123,8 @@ pub struct Player {
 
 impl Player {
     /// Production player. Unit tests get a fake device that does not open
-    /// the sound card; the binary gets rodio.
+    /// the sound card. The macOS binary gets rodio; other platforms report
+    /// the device as unavailable.
     pub(crate) fn start(persist: Option<PathBuf>) -> Self {
         Self::with_output(persist, default_output(), true)
     }
@@ -377,9 +378,14 @@ fn default_output() -> Box<dyn AudioOutput> {
     Box::new(audio::FakeAudio::successful())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 fn default_output() -> Box<dyn AudioOutput> {
     Box::new(audio::RodioOutput::spawn())
+}
+
+#[cfg(all(not(test), not(target_os = "macos")))]
+fn default_output() -> Box<dyn AudioOutput> {
+    Box::new(audio::UnavailableOutput)
 }
 
 #[cfg(test)]

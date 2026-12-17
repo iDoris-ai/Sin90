@@ -1,10 +1,14 @@
-//! Sound-device boundary. Production talks to rodio on a private thread.
-//! Tests use [`FakeAudio`] and never open a device.
+//! Sound-device boundary. On macOS, production talks to rodio on a private
+//! thread. Other platforms refuse to open a device. Tests use [`FakeAudio`]
+//! and never open a device.
 
 use std::path::Path;
 
 pub(super) enum AudioFault {
     Unavailable,
+    /// Constructed by the macOS decoder. Other platforms never reach it, so
+    /// a library build there would otherwise warn that the variant is unused.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     Decode,
 }
 
@@ -128,12 +132,12 @@ impl AudioOutput for FakeAudio {
 
 /// rodio's device handle (`MixerDeviceSink`, the 0.23 name of `OutputStream`)
 /// is not `Send`. It stays on this thread. Callers only hold a channel.
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 pub(super) struct RodioOutput {
     tx: Option<std::sync::mpsc::Sender<Cmd>>,
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 enum Cmd {
     Open(std::sync::mpsc::Sender<Result<(), AudioFault>>),
     Play(
@@ -146,7 +150,7 @@ enum Cmd {
     Finished(std::sync::mpsc::Sender<bool>),
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 struct Session {
     /// Kept alive for as long as playback should be possible. Dropping it
     /// closes the device. Never moved off this thread.
@@ -154,7 +158,7 @@ struct Session {
     player: Option<rodio::Player>,
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 impl RodioOutput {
     pub(super) fn spawn() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -190,7 +194,7 @@ impl RodioOutput {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 impl AudioOutput for RodioOutput {
     fn open_device(&mut self) -> Result<(), AudioFault> {
         self.rpc(Cmd::Open)?
@@ -220,7 +224,7 @@ impl AudioOutput for RodioOutput {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 fn audio_thread(rx: std::sync::mpsc::Receiver<Cmd>) {
     let mut session = Session {
         sink: None,
@@ -244,7 +248,7 @@ fn audio_thread(rx: std::sync::mpsc::Receiver<Cmd>) {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 impl Session {
     fn open(&mut self) -> Result<(), AudioFault> {
         if self.player.is_some() {
@@ -310,5 +314,31 @@ impl Session {
             Some(player) => !player.is_paused() && player.empty(),
             None => false,
         }
+    }
+}
+
+/// Non-macOS stand-in. The player API still runs; opening the device fails
+/// with [`AudioFault::Unavailable`], so nothing is sent to a sound card.
+#[cfg(all(not(test), not(target_os = "macos")))]
+pub(super) struct UnavailableOutput;
+
+#[cfg(all(not(test), not(target_os = "macos")))]
+impl AudioOutput for UnavailableOutput {
+    fn open_device(&mut self) -> Result<(), AudioFault> {
+        Err(AudioFault::Unavailable)
+    }
+
+    fn play_file(&mut self, _path: &Path) -> Result<(), AudioFault> {
+        Err(AudioFault::Unavailable)
+    }
+
+    fn pause(&mut self) {}
+
+    fn resume(&mut self) {}
+
+    fn stop(&mut self) {}
+
+    fn is_finished(&self) -> bool {
+        false
     }
 }

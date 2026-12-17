@@ -25,9 +25,6 @@ thiserror = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand = "0.9"
-# MP3 playback. `playback` opens the OS device (cpal); `symphonia-mp3` is the
-# only decoder. rodio 0.23 renamed `OutputStream` to `MixerDeviceSink`.
-rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = "0.10"
 hex = "0.4"
@@ -62,6 +59,13 @@ agent24-os-sdk = { git = "https://github.com/iDoris-ai/Agent24", tag = "agent24-
 # source and tag as the SDK above, so Cargo resolves to the exact same
 # `agent24-os-proto` build (one copy in the dependency graph, not two).
 agent24-os-proto = { git = "https://github.com/iDoris-ai/Agent24", tag = "agent24-os-sdk-v0.2.0" }
+
+# MP3 playback is macOS-only. rodio → cpal needs the ALSA headers on Linux,
+# and this player does not open a device there. `playback` opens the OS
+# device; `symphonia-mp3` is the only decoder. rodio 0.23 renamed
+# `OutputStream` to `MixerDeviceSink`.
+[target.'cfg(target_os = "macos")'.dependencies]
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3"] }
 
 [features]
 test-hooks = []
