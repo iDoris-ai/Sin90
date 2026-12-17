@@ -162,10 +162,15 @@ pub struct Sin90State {
     /// /ai/runs/{id}` → `aborted`, single-flight slot released, a second
     /// trigger right after gets `202`).
     pub run_hard_deadline: std::time::Duration,
+    /// Process-local mp3 player. Not persisted in sqlite — directory and mode
+    /// live in `<data_dir>/player.json`.
+    pub player: crate::player::Player,
 }
 
 impl Sin90State {
     pub fn new(store: Sin90Store, sink: Arc<dyn EventSink>, actor_keys: ActorKeys) -> Self {
+        let player =
+            crate::player::Player::start(store.data_dir().map(|dir| dir.join("player.json")));
         Self {
             store,
             sink,
@@ -173,6 +178,7 @@ impl Sin90State {
             ai_runs: SharedRunRegistry::default(),
             model: None,
             run_hard_deadline: super::ai_runs::RUN_HARD_DEADLINE,
+            player,
         }
     }
 

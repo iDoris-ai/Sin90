@@ -256,6 +256,13 @@ impl Sin90Store {
     pub fn outbox_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
         self.notify.clone()
     }
+
+    /// Directory review exports and `player.json` live in. `None` for a pure
+    /// in-memory store (`open_memory` without a test data dir).
+    #[must_use]
+    pub(crate) fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
 }
 
 /// Test-only escape hatches (raw SQL peeks + a mutation to prove event replay
