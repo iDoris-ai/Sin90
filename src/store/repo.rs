@@ -1826,11 +1826,13 @@ impl Sin90Store {
     /// M1 is a read-only view over what M0 already stores), so every rule here
     /// is built only from `status` and `created_at`:
     ///
-    /// - **must-do (≤3)**: tasks that already have a `direction_id` (an inbox
-    ///   item isn't "must-do" until a human puts it under a Direction),
-    ///   ordered `in_progress` first (finish what's started before starting
-    ///   more), then `planned`, then `backlog`; oldest-first within each tier
-    ///   so a task doesn't rot at the bottom of an ever-growing backlog.
+    /// - **must-do (≤3)**: open tasks picked by the Eisenhower quadrant the
+    ///   user sees on the today page (override first, else the AI's), not by
+    ///   Direction — the desktop has no way to file a task under a Direction
+    ///   (2026-12-25, author). `in_progress` first (finish what's started),
+    ///   then 重要紧急 (`do_first`), 重要不紧急 (`schedule`), 紧急不重要
+    ///   (`delegate`), then not yet sorted; 不重要不紧急 (`eliminate`) never
+    ///   shows. Within a tier `planned` before `backlog`, oldest first.
     /// - **deep block**: the single oldest still-`planned` `ScheduleBlock`
     ///   (FIFO). `ScheduleBlock` has no "which day" column in M0's schema, so
     ///   this is deliberately NOT "today's block" in the calendar sense — it's
@@ -1852,18 +1854,22 @@ impl Sin90Store {
         let mut tx = self.pool().begin().await?;
 
         let must_do = sqlx::query(
-            "SELECT id, direction_id, week_id, parent_task_id, title, status, kind, energy,
-                    est_minutes, carried_from, created_at, updated_at
-             FROM sin90_tasks
-             WHERE direction_id IS NOT NULL
-               AND status IN ('in_progress', 'planned', 'backlog')
+            "SELECT t.id, t.direction_id, t.week_id, t.parent_task_id, t.title, t.status,
+                    t.kind, t.energy, t.est_minutes, t.carried_from, t.created_at, t.updated_at
+             FROM sin90_tasks t
+             LEFT JOIN sin90_task_priorities p ON p.task_id = t.id
+             WHERE t.status IN ('in_progress', 'planned', 'backlog')
+               AND COALESCE(p.override_quadrant, p.ai_quadrant, '') <> 'eliminate'
              ORDER BY
-               CASE status
-                 WHEN 'in_progress' THEN 0
-                 WHEN 'planned' THEN 1
-                 ELSE 2
+               CASE t.status WHEN 'in_progress' THEN 0 ELSE 1 END,
+               CASE COALESCE(p.override_quadrant, p.ai_quadrant)
+                 WHEN 'do_first' THEN 0
+                 WHEN 'schedule' THEN 1
+                 WHEN 'delegate' THEN 2
+                 ELSE 3
                END,
-               created_at ASC
+               CASE t.status WHEN 'planned' THEN 0 ELSE 1 END,
+               t.created_at ASC
              LIMIT 3",
         )
         .fetch_all(&mut *tx)

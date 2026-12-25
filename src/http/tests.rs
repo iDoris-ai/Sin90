@@ -1227,6 +1227,59 @@ async fn capture_accepts_the_automation_key_unlike_every_other_direct_write_rout
 }
 
 #[tokio::test]
+async fn today_must_do_picks_by_quadrant_without_a_direction() {
+    // 2026-12-25：桌面端没有给任务归方向的入口，作者的待办都只分了四象限。
+    let (app, _sink) = test_app().await;
+    let mut ids = std::collections::HashMap::new();
+    for (title, quadrant) in [
+        ("eliminate oldest", Some("eliminate")),
+        ("schedule", Some("schedule")),
+        ("unsorted", None),
+        ("do first", Some("do_first")),
+        ("delegate", Some("delegate")),
+    ] {
+        let task = body_json(
+            app.clone()
+                .oneshot(human_req("POST", "/tasks", json!({"title": title})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let id = task["id"].as_str().unwrap().to_string();
+        if let Some(q) = quadrant {
+            let resp = app
+                .clone()
+                .oneshot(human_req(
+                    "PUT",
+                    &format!("/tasks/{id}/priority/override"),
+                    json!({"quadrant": q, "rationale": "test"}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        ids.insert(title, id);
+    }
+
+    let today = body_json(app.oneshot(get_req("/today")).await.unwrap()).await;
+    let must_do: Vec<&str> = today["must_do"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        must_do,
+        vec![
+            ids["do first"].as_str(),
+            ids["schedule"].as_str(),
+            ids["delegate"].as_str(),
+        ],
+        "重要紧急 > 重要不紧急 > 紧急不重要；不重要不紧急不进来，未分类排最后"
+    );
+}
+
+#[tokio::test]
 async fn today_must_do_orders_in_progress_before_planned_before_backlog_oldest_first() {
     let (app, _sink) = test_app().await;
     let area = body_json(
