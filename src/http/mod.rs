@@ -256,6 +256,8 @@ pub fn router(state: Sin90State, mounted: bool) -> axum::Router {
         .route("/player/play", post(player::play))
         .route("/player/pause", post(player::pause))
         .route("/player/next", post(player::next))
+        .route("/player/tracks", get(player::tracks))
+        .route("/player/play-track", post(player::play_track))
         .route("/player/mode", post(player::mode));
     if mounted {
         r = r.route("/_a24/scheduler/fired", post(scheduler_fired));

@@ -9,9 +9,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::player::{CommandError, PlayMode};
+use crate::player::{CommandError, PlayMode, PlayTrackError, TrackListItem};
 
 use super::state::Sin90State;
 use super::{error_response, parse};
@@ -26,6 +26,17 @@ struct LibraryBody {
 #[serde(deny_unknown_fields)]
 struct ModeBody {
     mode: PlayMode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlayTrackBody {
+    index: usize,
+}
+
+#[derive(Serialize)]
+struct TracksBody {
+    tracks: Vec<TrackListItem>,
 }
 
 pub(super) async fn get(State(state): State<Sin90State>) -> Response {
@@ -68,6 +79,40 @@ pub(super) async fn pause(State(state): State<Sin90State>) -> Response {
 
 pub(super) async fn next(State(state): State<Sin90State>) -> Response {
     Json(state.player.next()).into_response()
+}
+
+pub(super) async fn tracks(State(state): State<Sin90State>) -> Response {
+    Json(TracksBody {
+        tracks: state.player.tracks(),
+    })
+    .into_response()
+}
+
+pub(super) async fn play_track(
+    State(state): State<Sin90State>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = require_json(&headers) {
+        return response;
+    }
+    let req: PlayTrackBody = match parse(&body, "player play-track") {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    match state.player.play_track(req.index) {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(PlayTrackError::NoLibrary) => error_response(
+            StatusCode::CONFLICT,
+            "no_library",
+            "no music directory has been chosen",
+        ),
+        Err(PlayTrackError::BadIndex) => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "bad_index",
+            "track index is out of range",
+        ),
+    }
 }
 
 pub(super) async fn mode(
@@ -156,6 +201,14 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+
     fn post(uri: &str, body: Option<Value>) -> Request<Body> {
         let mut builder = Request::builder().method("POST").uri(uri);
         let body = match body {
@@ -230,5 +283,146 @@ mod tests {
         let body = json_of(response).await;
         assert_eq!(body["error"]["code"], "no_tracks");
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    fn music_dir(names: &[&str]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("sin90-http-tracks-{}", crate::core::ulid()));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in names {
+            let path = root.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, b"mp3").unwrap();
+        }
+        root
+    }
+
+    #[tokio::test]
+    async fn tracks_are_empty_until_a_library_is_chosen_then_follow_scan_order() {
+        let app = app().await;
+        let response = app.clone().oneshot(get("/player/tracks")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_of(response).await;
+        assert_eq!(body, serde_json::json!({ "tracks": [] }));
+
+        let root = music_dir(&["b.mp3", "a.mp3"]);
+        let chosen = app
+            .clone()
+            .oneshot(post(
+                "/player/library",
+                Some(serde_json::json!({ "dir": root })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(chosen.status(), StatusCode::OK);
+
+        let response = app.clone().oneshot(get("/player/tracks")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_of(response).await;
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "tracks": [
+                    { "index": 0, "name": "a.mp3" },
+                    { "index": 1, "name": "b.mp3" }
+                ]
+            })
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn play_track_starts_that_song_and_leaves_the_mode_alone() {
+        let app = app().await;
+        let root = music_dir(&["a.mp3", "b.mp3", "c.mp3"]);
+        app.clone()
+            .oneshot(post(
+                "/player/library",
+                Some(serde_json::json!({ "dir": root })),
+            ))
+            .await
+            .unwrap();
+        app.clone()
+            .oneshot(post(
+                "/player/mode",
+                Some(serde_json::json!({ "mode": "repeat_one" })),
+            ))
+            .await
+            .unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(post(
+                "/player/play-track",
+                Some(serde_json::json!({ "index": 1 })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_of(response).await;
+        assert_eq!(body["state"], "playing");
+        assert_eq!(body["mode"], "repeat_one");
+        assert_eq!(body["track"]["index"], 1);
+        assert_eq!(body["track"]["name"], "b.mp3");
+        assert_eq!(body["track"]["total"], 3);
+        assert!(body["error"].is_null());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn play_track_out_of_range_is_422() {
+        let app = app().await;
+        let root = music_dir(&["a.mp3"]);
+        app.clone()
+            .oneshot(post(
+                "/player/library",
+                Some(serde_json::json!({ "dir": root })),
+            ))
+            .await
+            .unwrap();
+        let response = app
+            .oneshot(post(
+                "/player/play-track",
+                Some(serde_json::json!({ "index": 1 })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = json_of(response).await;
+        assert_eq!(body["error"]["code"], "bad_index");
+        assert!(body["error"]["message"].is_string());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn play_track_without_a_directory_is_409() {
+        let app = app().await;
+        let response = app
+            .oneshot(post(
+                "/player/play-track",
+                Some(serde_json::json!({ "index": 0 })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = json_of(response).await;
+        assert_eq!(body["error"]["code"], "no_library");
+        assert!(body["error"]["message"].is_string());
+    }
+
+    #[tokio::test]
+    async fn play_track_with_a_non_json_content_type_is_415() {
+        let app = app().await;
+        let request = Request::builder()
+            .method("POST")
+            .uri("/player/play-track")
+            .header("content-type", "text/plain")
+            .body(Body::from(r#"{"index":0}"#))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let body = json_of(response).await;
+        assert_eq!(body["error"]["code"], "unsupported_media_type");
     }
 }
