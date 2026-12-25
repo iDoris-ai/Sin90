@@ -43,6 +43,14 @@ pub struct TrackView {
     pub name: String,
 }
 
+/// One row of `GET /player/tracks`. `index` is the position in the player's
+/// own list; `name` is the same string [`TrackView::name`] uses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TrackListItem {
+    pub index: usize,
+    pub name: String,
+}
+
 /// Wire body of every player route that succeeds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlayerState {
@@ -58,6 +66,12 @@ pub(crate) enum CommandError {
     NoLibrary,
     DirUnreadable(String),
     NoTracks,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PlayTrackError {
+    NoLibrary,
+    BadIndex,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -206,15 +220,36 @@ impl Player {
             return Ok(model.view());
         }
         let index = model.index.unwrap_or(0).min(model.tracks.len() - 1);
-        model.index = Some(index);
-        let path = model.tracks[index].path.clone();
-        if let Err(fault) = start_file(&mut audio, &path) {
-            model.transport = Transport::Stopped;
-            model.error = Some(fault_error(fault));
-            return Ok(model.view());
+        start_index(&mut model, &mut audio, index);
+        Ok(model.view())
+    }
+
+    /// Names in the same order as the internal list. No folder, or a folder
+    /// that produced no rows, is an empty vec.
+    pub(crate) fn tracks(&self) -> Vec<TrackListItem> {
+        self.lock_model()
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| TrackListItem {
+                index,
+                name: track.name.clone(),
+            })
+            .collect()
+    }
+
+    /// Start `index` now. Mode stays as it is, so the next button and
+    /// auto-advance continue from this track under the current mode.
+    pub(crate) fn play_track(&self, index: usize) -> Result<PlayerState, PlayTrackError> {
+        let mut model = self.lock_model();
+        if model.dir.is_none() {
+            return Err(PlayTrackError::NoLibrary);
         }
-        model.transport = Transport::Playing;
-        model.error = None;
+        if index >= model.tracks.len() {
+            return Err(PlayTrackError::BadIndex);
+        }
+        let mut audio = self.lock_audio();
+        start_index(&mut model, &mut audio, index);
         Ok(model.view())
     }
 
@@ -234,19 +269,8 @@ impl Player {
         }
         let index = model.index.unwrap_or(0);
         let next = advance(model.mode, index, model.tracks.len(), true);
-        model.index = Some(next);
-        let path = model.tracks[next].path.clone();
         let mut audio = self.lock_audio();
-        match start_file(&mut audio, &path) {
-            Ok(()) => {
-                model.transport = Transport::Playing;
-                model.error = None;
-            }
-            Err(fault) => {
-                model.transport = Transport::Stopped;
-                model.error = Some(fault_error(fault));
-            }
-        }
+        start_index(&mut model, &mut audio, next);
         model.view()
     }
 
@@ -263,15 +287,7 @@ impl Player {
         }
         let index = model.index.unwrap_or(0);
         let next = advance(model.mode, index, model.tracks.len(), false);
-        model.index = Some(next);
-        let path = model.tracks[next].path.clone();
-        match start_file(&mut audio, &path) {
-            Ok(()) => model.error = None,
-            Err(fault) => {
-                model.transport = Transport::Stopped;
-                model.error = Some(fault_error(fault));
-            }
-        }
+        start_index(&mut model, &mut audio, next);
     }
 
     fn spawn_poller(&self) {
@@ -331,6 +347,24 @@ impl Player {
 fn start_file(audio: &mut Box<dyn AudioOutput>, path: &Path) -> Result<(), AudioFault> {
     audio.open_device()?;
     audio.play_file(path)
+}
+
+/// Start one track the same way [`Player::play`] (from stopped) and
+/// [`Player::next`] do: open the file, mark transport playing, clear any
+/// previous error. Does not touch [`Model::mode`].
+fn start_index(model: &mut Model, audio: &mut Box<dyn AudioOutput>, index: usize) {
+    model.index = Some(index);
+    let path = model.tracks[index].path.clone();
+    match start_file(audio, &path) {
+        Ok(()) => {
+            model.transport = Transport::Playing;
+            model.error = None;
+        }
+        Err(fault) => {
+            model.transport = Transport::Stopped;
+            model.error = Some(fault_error(fault));
+        }
+    }
 }
 
 fn fault_error(fault: AudioFault) -> PlaybackError {
@@ -500,5 +534,79 @@ mod tests {
         assert_eq!(state.track.unwrap().name, "a.mp3");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn tracks_follow_the_internal_list_and_are_empty_without_a_library() {
+        let player = Player::with_output(None, Box::new(FakeAudio::successful()), false);
+        assert!(player.tracks().is_empty());
+
+        let root = temp_dir("sin90-list");
+        touch_tree(&root, &["b.mp3", "a.mp3", "nested/c.mp3"]);
+        player.set_library(root.to_str().unwrap()).unwrap();
+        let listed = player.tracks();
+        assert_eq!(
+            listed,
+            vec![
+                TrackListItem {
+                    index: 0,
+                    name: "a.mp3".into(),
+                },
+                TrackListItem {
+                    index: 1,
+                    name: "b.mp3".into(),
+                },
+                TrackListItem {
+                    index: 2,
+                    name: "c.mp3".into(),
+                },
+            ]
+        );
+        let playing = player.play().unwrap();
+        assert_eq!(playing.track.unwrap().name, listed[0].name);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_track_starts_that_index_and_keeps_the_mode() {
+        let root = temp_dir("sin90-pick");
+        touch_tree(&root, &["a.mp3", "b.mp3", "c.mp3"]);
+        let fake = FakeAudio::successful();
+        let player = Player::with_output(None, Box::new(fake.clone()), false);
+        player.set_library(root.to_str().unwrap()).unwrap();
+        player.set_mode(PlayMode::RepeatOne);
+
+        let state = player.play_track(1).unwrap();
+        assert_eq!(state.state, Transport::Playing);
+        assert_eq!(state.mode, PlayMode::RepeatOne);
+        assert_eq!(state.error, None);
+        let track = state.track.unwrap();
+        assert_eq!(track.index, 1);
+        assert_eq!(track.name, "b.mp3");
+
+        fake.mark_finished();
+        player.poll();
+        assert_eq!(player.snapshot().track.unwrap().name, "b.mp3");
+
+        let jumped = player.next();
+        assert_eq!(jumped.mode, PlayMode::RepeatOne);
+        assert_eq!(jumped.state, Transport::Playing);
+        assert_eq!(jumped.track.unwrap().name, "c.mp3");
+
+        player.set_mode(PlayMode::Sequential);
+        player.play_track(0).unwrap();
+        fake.mark_finished();
+        player.poll();
+        assert_eq!(player.snapshot().track.unwrap().name, "b.mp3");
+
+        assert_eq!(player.play_track(3), Err(PlayTrackError::BadIndex));
+        assert_eq!(player.snapshot().track.unwrap().name, "b.mp3");
+        assert_eq!(player.snapshot().mode, PlayMode::Sequential);
+
+        let bare = Player::with_output(None, Box::new(FakeAudio::successful()), false);
+        assert_eq!(bare.play_track(0), Err(PlayTrackError::NoLibrary));
+        assert!(bare.tracks().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
