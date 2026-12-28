@@ -93,7 +93,7 @@ jobs:
       - name: Install Agent24 CLI (package-integrity)
         shell: bash
         env:
-          AGENT24_REV: b059da114aa736c7434dc5304b015cd0dd7103a9
+          AGENT24_REV: e45e4f9a5aee2b95b1d205c116166c96127d1798
         run: |
           set -euo pipefail
           cargo install --locked --git https://github.com/iDoris-ai/Agent24 \
