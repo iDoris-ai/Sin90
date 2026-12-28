@@ -1,11 +1,11 @@
-//! HTTP contracts for the briefing routes (issue #102, contract 取稿方式 A):
-//! `POST /briefings/generate`, `GET /briefings/today`, `POST /briefings/heard`.
+//! HTTP contracts for briefing generation, progress, playback and storage.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+use agent24_os_sdk::testing::{fake_kernel, read_request, respond, FakePeer};
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -276,6 +276,7 @@ async fn briefing_generate_nothing_matched_when_model_selects_nothing_surviving(
 async fn briefing_generate_invalid_model_json_is_502_not_a_fallback() {
     let (app, _caller) = app_with_model(Ok(ok_reply("不是 JSON。"))).await;
     let resp = app
+        .clone()
         .oneshot(human_req(
             "POST",
             "/briefings/generate",
@@ -285,6 +286,7 @@ async fn briefing_generate_invalid_model_json_is_502_not_a_fallback() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(body_json(resp).await["error"]["code"], "invalid_output");
+    assert_eq!(progress(&app).await["error"], "invalid_output");
 }
 
 #[tokio::test]
@@ -295,6 +297,7 @@ async fn briefing_generate_model_failure_is_502() {
     }))
     .await;
     let resp = app
+        .clone()
         .oneshot(human_req(
             "POST",
             "/briefings/generate",
@@ -304,6 +307,7 @@ async fn briefing_generate_model_failure_is_502() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(body_json(resp).await["error"]["code"], "model_unavailable");
+    assert_eq!(progress(&app).await["error"], "model_unavailable");
 }
 
 #[tokio::test]
@@ -675,4 +679,305 @@ async fn briefing_generate_model_path_also_enforces_the_new_caps() {
         .map(|i| i["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec!["a"]);
+}
+
+// ---- Kernel-mediated daily feed and observable progress --------------------
+
+async fn app_with_kernel() -> (axum::Router, FakePeer) {
+    use crate::adapter_agent24::clients::{ModelClient, NetClient};
+
+    let (conn, peer) = fake_kernel(vec!["_a24/net/".into(), "_a24/model/".into()]).await;
+    let mut state = Sin90State::new(
+        Sin90Store::open_memory().await.unwrap(),
+        Arc::new(RecordingSink::default()),
+        ActorKeys {
+            human: HUMAN.into(),
+            automation: AUTOMATION.into(),
+        },
+    );
+    state.net = Some(Arc::new(NetClient::new(&conn).unwrap()));
+    state.model = Some(Arc::new(ModelClient::new(&conn).unwrap()));
+    (router(state, false), peer)
+}
+
+async fn progress(app: &axum::Router) -> Value {
+    let resp = app
+        .clone()
+        .oneshot(get_req("/briefings/progress"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    body_json(resp).await["progress"].take()
+}
+
+fn start_generate(
+    app: &axum::Router,
+    body: Value,
+) -> tokio::task::JoinHandle<axum::response::Response> {
+    let request = app
+        .clone()
+        .oneshot(human_req("POST", "/briefings/generate", body));
+    tokio::spawn(async move { request.await.unwrap() })
+}
+
+async fn next_call(peer: &mut FakePeer, method: &str) -> Value {
+    let call = tokio::time::timeout(std::time::Duration::from_secs(5), read_request(peer))
+        .await
+        .expect("expected a kernel call");
+    assert_eq!(call["method"], method);
+    call
+}
+
+fn issue(items: Value, missing: Value) -> String {
+    let text = json!({"date": DATE, "items": items, "missing": missing, "general": ["w1"]});
+    json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":text.to_string()}]}})
+        .to_string()
+}
+
+fn feed_item(id: &str, domain: &str) -> Value {
+    json!({
+        "id": id, "title": "标题", "domain": domain, "one_liner": "原句",
+        "detail": "详情", "source_url": format!("https://example.com/{id}"),
+        "published_at":"2026-01-02T00:00:00Z", "tags":["news"], "confidence":"verified",
+        "ignored_field":true
+    })
+}
+
+async fn reply_to_model(peer: &mut FakePeer, call: &Value) {
+    respond(peer, call, json!({
+        "text": r#"{"items":[{"id":"w1","sentence":"提炼。"}]}"#,
+        "model_id":"test-model", "tier":"local", "usage":{"prompt_tokens":10,"completion_tokens":5}
+    })).await;
+}
+
+#[tokio::test]
+async fn generate_without_items_fetches_through_the_kernel() {
+    let (app, mut peer) = app_with_kernel().await;
+    let job = start_generate(&app, json!({"date": DATE}));
+    let fetch = next_call(&mut peer, "_a24/net/fetch").await;
+    let params = &fetch["params"];
+    assert_eq!(params["url"], "https://blog.mushroom.cv/api/mcp");
+    assert_eq!(params["method"], "POST");
+    assert_eq!(
+        params["headers"],
+        json!({"content-type":"application/json"})
+    );
+    let body: Value = serde_json::from_str(params["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"get_daily_briefing","arguments":{"date":DATE}}
+        })
+    );
+    let items = json!([
+        feed_item("w1","world"), feed_item("w1","dup"),
+        {"id":"bad","title":"bad","source_url":"/relative"}, {}
+    ]);
+    respond(
+        &mut peer,
+        &fetch,
+        json!({"status":200,"body":issue(items, json!([]))}),
+    )
+    .await;
+    let model = next_call(&mut peer, "_a24/model/complete").await;
+    let input: Value =
+        serde_json::from_str(model["params"]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        input["items"],
+        json!([{
+            "id":"w1", "title":"标题", "domain":"world", "description":"详情", "tags":["news"]
+        }])
+    );
+    reply_to_model(&mut peer, &model).await;
+    let resp = job.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["items"][0]["sentence"], "提炼。");
+    assert_eq!(body["items"][0]["url"], "https://example.com/w1");
+    let today = app
+        .oneshot(get_req(&format!("/briefings/today?date={DATE}")))
+        .await
+        .unwrap();
+    assert_eq!(body_json(today).await, body);
+}
+
+#[tokio::test]
+async fn generate_with_items_still_works() {
+    let (app, mut peer) = app_with_kernel().await;
+    let job = start_generate(&app, generate_body(DATE, vec![item("w1")]));
+    let model = next_call(&mut peer, "_a24/model/complete").await;
+    reply_to_model(&mut peer, &model).await;
+    let resp = job.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["items"][0]["title"], "w1 标题");
+    assert_eq!(progress(&app).await["stage"], "done");
+}
+
+#[tokio::test]
+async fn progress_reports_the_stages() {
+    let (app, mut peer) = app_with_kernel().await;
+    assert!(progress(&app).await.is_null());
+    let job = start_generate(&app, json!({"date": DATE, "source":"mushroom"}));
+    let fetch = next_call(&mut peer, "_a24/net/fetch").await;
+    let p = progress(&app).await;
+    assert_eq!(p["stage"], "fetching");
+    assert_eq!(p["date"], DATE);
+    assert!(p["total"].is_null());
+    assert!(p["elapsed_ms"].is_u64() && p["stage_elapsed_ms"].is_u64());
+    let items = json!([
+        feed_item("w1", "world"),
+        feed_item("blank", " "),
+        feed_item("eth", "ethereum"),
+        feed_item("w2", "world")
+    ]);
+    let missing = json!([{"domain":"markets"},{"domain":" "},"world",7]);
+    respond(
+        &mut peer,
+        &fetch,
+        json!({"status":200,"body":issue(items, missing)}),
+    )
+    .await;
+    let model = next_call(&mut peer, "_a24/model/complete").await;
+    let p = progress(&app).await;
+    assert_eq!(p["stage"], "distilling");
+    assert_eq!(p["total"], 4);
+    assert_eq!(
+        p["by_domain"],
+        json!([
+            {"domain":"world","count":2}, {"domain":"other","count":1}, {"domain":"ethereum","count":1}
+        ])
+    );
+    assert_eq!(p["missing"], json!(["markets", "world"]));
+    reply_to_model(&mut peer, &model).await;
+    assert_eq!(job.await.unwrap().status(), StatusCode::OK);
+    let p = progress(&app).await;
+    assert_eq!(p["stage"], "done");
+    assert!(p["error"].is_null());
+    assert_eq!(p["total"], 4);
+}
+
+#[tokio::test]
+async fn missing_net_handle_returns_feed_unavailable() {
+    let (app, caller) = app_with_model(Ok(ok_reply("{}"))).await;
+    let resp = start_generate(&app, json!({"date": DATE})).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(body_json(resp).await["error"]["code"], "feed_unavailable");
+    let p = progress(&app).await;
+    assert_eq!(p["stage"], "failed");
+    assert_eq!(p["error"], "feed_unavailable");
+    assert_eq!(caller.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_day_without_items_is_empty_but_feed_errors_do_not_overwrite_it() {
+    let (app, mut peer) = app_with_kernel().await;
+    let job = start_generate(&app, json!({"date":DATE}));
+    let fetch = next_call(&mut peer, "_a24/net/fetch").await;
+    respond(
+        &mut peer,
+        &fetch,
+        json!({"status":200,"body":issue(json!([]), Value::Null)}),
+    )
+    .await;
+    let empty = body_json(job.await.unwrap()).await;
+    assert_eq!(empty["reason"], "no_new_items");
+    for reply in [
+        json!({"status":503,"body":"unavailable"}),
+        json!({"status":200,"body":"not JSON"}),
+        json!({"status":200,"body":r#"{"result":{"isError":true,"content":[{"text":"{}"}]}}"#}),
+        json!({"status":200,"body":r#"{"result":{"content":[]}}"#}),
+        json!({"status":200,"body":r#"{"result":{"content":[{"text":"invalid"}]}}"#}),
+    ] {
+        let job = start_generate(&app, json!({"date":DATE}));
+        let fetch = next_call(&mut peer, "_a24/net/fetch").await;
+        respond(&mut peer, &fetch, reply).await;
+        let resp = job.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(body_json(resp).await["error"]["code"], "feed_unavailable");
+        assert_eq!(progress(&app).await["stage"], "failed");
+    }
+    let today = app
+        .oneshot(get_req(&format!("/briefings/today?date={DATE}")))
+        .await
+        .unwrap();
+    assert_eq!(body_json(today).await, empty);
+}
+
+#[tokio::test]
+async fn invalid_or_unauthorized_generate_does_not_start_fetching() {
+    let (app, _) = app_with_model(Ok(ok_reply("{}"))).await;
+    for body in [
+        json!({"date":"2026-02-30"}),
+        json!({"date":DATE,"source":"bad"}),
+        json!({"date":DATE,"source":"mushroom","items":null}),
+        json!({"items":[]}),
+    ] {
+        let resp = start_generate(&app, body).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    let resp = app
+        .clone()
+        .oneshot(automation_req(
+            "POST",
+            "/briefings/generate",
+            json!({"date":DATE}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(progress(&app).await.is_null());
+}
+
+#[tokio::test]
+async fn earlier_fetch_cannot_overwrite_newer_progress() {
+    let (app, mut peer) = app_with_kernel().await;
+    let job = start_generate(&app, json!({"date":DATE}));
+    let fetch = next_call(&mut peer, "_a24/net/fetch").await;
+    let newer = start_generate(&app, generate_body("2026-12-05", vec![]))
+        .await
+        .unwrap();
+    assert_eq!(newer.status(), StatusCode::OK);
+    respond(&mut peer, &fetch, json!({"status":500, "body":""})).await;
+    assert_eq!(job.await.unwrap().status(), StatusCode::BAD_GATEWAY);
+    let p = progress(&app).await;
+    assert_eq!(p["date"], "2026-12-05");
+    assert_eq!(p["stage"], "done");
+}
+
+#[tokio::test]
+async fn kernel_rejection_is_feed_unavailable_without_exposing_rpc_details() {
+    let (app, mut peer) = app_with_kernel().await;
+    let before = jiff::Zoned::now().date().to_string();
+    let job = start_generate(&app, json!({}));
+    let fetch = next_call(&mut peer, "_a24/net/fetch").await;
+    let after = jiff::Zoned::now().date().to_string();
+    let body: Value = serde_json::from_str(fetch["params"]["body"].as_str().unwrap()).unwrap();
+    let date = &body["params"]["arguments"]["date"];
+    assert!(date == &before || date == &after);
+    agent24_os_sdk::testing::respond_error(
+        &mut peer,
+        &fetch,
+        -32003,
+        "forbidden",
+        "private detail",
+    )
+    .await;
+    let resp = job.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let error = body_json(resp).await;
+    assert_eq!(error["error"]["code"], "feed_unavailable");
+    assert!(!error.to_string().contains("private detail"));
+}
+
+#[tokio::test]
+async fn cancelled_generate_does_not_stay_fetching() {
+    let (app, mut peer) = app_with_kernel().await;
+    let job = start_generate(&app, json!({"date":DATE}));
+    next_call(&mut peer, "_a24/net/fetch").await;
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
+    let p = progress(&app).await;
+    assert_eq!(p["stage"], "failed");
+    assert_eq!(p["error"], "cancelled");
 }

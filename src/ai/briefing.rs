@@ -1,10 +1,7 @@
-//! 「耳机里的日报」提炼 (issue #102, contract 取稿方式 A): ONE
-//! `_a24/model/complete` call that turns the daemon-supplied blog items into
-//! one-sentence broadcast lines.
+//! 「耳机里的日报」提炼 (issue #102): ONE `_a24/model/complete` call turns
+//! items from `briefing_feed` or the request body into broadcast lines.
 //!
-//! Sin90 never fetches the feed itself (sandboxed — no outbound HTTP); the
-//! Agent24 daemon puts the day's items in the request body and this module
-//! only distills them. The engine ladder (`ladder::plan`) collapses here to
+//! The engine ladder (`ladder::plan`) collapses here to
 //! its single `Model(Local)` step: the manifest is `local_only`
 //! (`ports::MODEL_ACCESS`), so no `Executive` step is ever scheduled, and the
 //! contract forbids a reflex fallback — invalid model output is an ERROR, not
@@ -69,7 +66,7 @@ impl Confidence {
     }
 }
 
-/// One feed item as the daemon hands it over (already day-filtered, `url`
+/// One feed item ready for distillation (already day-filtered, `url`
 /// absolute). `description` is the item's summary and may be null.
 /// `one_liner`/`domain`/`confidence` are the optional fields the blog's
 /// `get_daily_briefing` adds; `one_liner` is what the no-extract mode plays.

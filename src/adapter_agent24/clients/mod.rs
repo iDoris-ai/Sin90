@@ -24,6 +24,7 @@ pub mod approval;
 pub mod error;
 pub mod memory;
 pub mod model;
+mod net;
 pub mod scheduler;
 // `pub(crate)`, not private: T3.3.2's reconciler (`adapter_agent24::reconciler`,
 // a SIBLING of this module, not a descendant) needs the same fake-kernel
@@ -36,6 +37,7 @@ pub mod scheduler;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use agent24_os_sdk::NetClient;
 pub use approval::ApprovalClient;
 pub use error::ClientError;
 pub use memory::MemoryClient;
@@ -49,11 +51,12 @@ pub struct Clients {
     pub scheduler: Option<SchedulerClient>,
     pub memory: Option<MemoryClient>,
     pub approval: Option<ApprovalClient>,
+    pub net: Option<NetClient>,
 }
 
 impl Clients {
-    /// Builds all three from one `agent24_os_sdk::Module` — cheap (each of
-    /// `Module::scheduler()`/`memory()`/`approval()` is just an
+    /// Builds the clients from one `agent24_os_sdk::Module` — cheap (each of
+    /// `Module::scheduler()`/`memory()`/`approval()`/`net()` is just an
     /// `Offer.provides` prefix check plus an `Arc` clone), safe to call more
     /// than once if a caller ever needs to.
     #[must_use]
@@ -62,6 +65,7 @@ impl Clients {
             scheduler: module.scheduler().map(SchedulerClient::from_sdk),
             memory: module.memory().map(MemoryClient::from_sdk),
             approval: module.approval(),
+            net: module.net(),
         }
     }
 }

@@ -1,6 +1,7 @@
-//! 「耳机里的日报」路由 (issue #102, contract 取稿方式 A) — Sin90 不出站，
-//! 条目由 Agent24 守护进程放进 `generate` 的请求体；Sin90 只做提炼和存储。
+//! 「耳机里的日报」路由。省略 `items` 时经内核取稿，显式传入（含空数组）
+//! 时直接沿用请求内的条目。
 //!
+//! - `GET /briefings/progress` — 最近一次生成的进度（仅内存）。
 //! - `POST /briefings/generate` — 校验请求体 → 一次
 //!   [`crate::ai::briefing::distill`]（local_only 的引擎梯塌缩成唯一的
 //!   `Model(Local)` 步）→ 覆盖写入当天简报 → 200 返回与 `today` 同形的对象。
@@ -22,7 +23,10 @@
 //!
 //! Actor 门：`generate`/`heard` 与现有直写路由同档，必须 human key
 //! （`require_human`；automation key 收到同样的 403 拒绝）；`today` 是纯读，
-//! 不设门（同 `GET /tasks`）。
+//! 与 `progress` 都不设门（同 `GET /tasks`）。
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -33,6 +37,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::ai::briefing::{self, BriefingItemInput, Confidence, DistillError, DistillOutcome};
+use crate::ai::briefing_feed;
 use crate::core;
 use crate::store::{Briefing, BriefingItem};
 
@@ -42,18 +47,28 @@ use super::{error_response, map_err, parse};
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenerateReq {
-    date: String,
-    source: String,
-    #[serde(default)]
-    items: Vec<ItemReq>,
+    #[serde(default, deserialize_with = "present")]
+    date: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    source: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    items: Option<Vec<ItemReq>>,
     /// 通用播报的条目 id 顺序；带上它走不萃取模式（不调模型）。
     #[serde(default)]
     general: Option<Vec<String>>,
 }
 
+// Only omission selects the default. In particular, `items: null` must
+// remain a 400 and never trigger a network request.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 /// One feed item as it arrives on the wire. `id`/`title`/`url` 必填；
 /// `description` 可空；`category`/`pub_date` 守护进程会带上但 Sin90 不用
-/// （当天过滤由守护进程负责），原样接收、忽略。`one_liner`/`domain`/
+/// （博客已按日期分期），原样接收、忽略。`one_liner`/`domain`/
 /// `confidence` 是博客 `get_daily_briefing` 新增的可选字段。
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +92,143 @@ struct ItemReq {
     domain: Option<String>,
     #[serde(default)]
     confidence: Option<String>,
+}
+
+impl ItemReq {
+    fn into_input(self) -> Result<BriefingItemInput, String> {
+        let confidence = self.confidence.as_deref().and_then(Confidence::parse);
+        if let (Some(c), None) = (&self.confidence, confidence) {
+            return Err(format!(
+                "item {} has invalid confidence {c:?}; expected \"verified\" or \"reported\"",
+                self.id
+            ));
+        }
+        Ok(BriefingItemInput {
+            id: self.id,
+            title: self.title,
+            description: self.description,
+            tags: self.tags,
+            url: self.url,
+            one_liner: self.one_liner,
+            domain: self.domain,
+            confidence,
+        })
+    }
+}
+
+/// Only the latest attempt is visible. An older request can still finish
+/// after a new one starts, so each writer checks its generation.
+#[derive(Clone, Default)]
+pub(super) struct BriefingProgress(Arc<Mutex<Option<Progress>>>);
+
+struct Progress {
+    generation: u64,
+    date: String,
+    stage: &'static str,
+    started: Instant,
+    stage_started: Instant,
+    total: Option<usize>,
+    by_domain: Vec<(String, usize)>,
+    missing: Vec<String>,
+    error: Option<&'static str>,
+}
+
+struct Attempt<'a> {
+    latest: &'a BriefingProgress,
+    generation: u64,
+}
+
+impl BriefingProgress {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Progress>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn begin(&self, date: &str) -> Attempt<'_> {
+        let mut slot = self.lock();
+        let generation = slot.as_ref().map_or(1, |p| p.generation.wrapping_add(1));
+        let now = Instant::now();
+        *slot = Some(Progress {
+            generation,
+            date: date.to_owned(),
+            stage: "fetching",
+            started: now,
+            stage_started: now,
+            total: None,
+            by_domain: Vec::new(),
+            missing: Vec::new(),
+            error: None,
+        });
+        Attempt {
+            latest: self,
+            generation,
+        }
+    }
+}
+
+impl Attempt<'_> {
+    fn update(&self, stage: &'static str, change: impl FnOnce(&mut Progress)) {
+        let mut slot = self.latest.lock();
+        if let Some(p) = slot
+            .as_mut()
+            .filter(|p| p.generation == self.generation && p.stage != "done" && p.stage != "failed")
+        {
+            p.stage = stage;
+            p.stage_started = Instant::now();
+            change(p);
+        }
+    }
+
+    fn distilling(&self, items: &[BriefingItemInput], missing: Vec<String>) {
+        self.update("distilling", |p| {
+            p.total = Some(items.len());
+            p.missing = missing;
+            for item in items {
+                let key = item
+                    .domain
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("other");
+                if let Some((_, count)) = p.by_domain.iter_mut().find(|(name, _)| name == key) {
+                    *count += 1;
+                } else {
+                    p.by_domain.push((key.to_owned(), 1));
+                }
+            }
+        });
+    }
+
+    fn failed(&self, code: &'static str) {
+        self.update("failed", |p| p.error = Some(code));
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        // A disconnected caller may cancel generate while fetching, distilling or saving.
+        self.failed("cancelled");
+    }
+}
+
+pub async fn progress(State(state): State<Sin90State>) -> Json<serde_json::Value> {
+    let slot = state.briefing_progress.lock();
+    let progress = slot.as_ref().map(|p| {
+        let now = Instant::now();
+        json!({
+            "date": p.date,
+            "stage": p.stage,
+            "elapsed_ms": (now - p.started).as_millis(),
+            "stage_elapsed_ms": (now - p.stage_started).as_millis(),
+            "total": p.total,
+            "by_domain": p.by_domain.iter().map(|(domain, count)| json!({
+                "domain": domain,
+                "count": count,
+            })).collect::<Vec<_>>(),
+            "missing": p.missing,
+            "error": p.error,
+        })
+    });
+    Json(json!({ "progress": progress }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,7 +304,7 @@ fn assemble_briefing(
 /// `"no_new_items"`（不调模型）或 `"nothing_matched"`。带 `general` 走不萃取
 /// 模式：按 `general` 顺序用各条 `one_liner`，不调模型，`model` 记 `"none"`。
 /// 400：请求体非法（超 50 条、缺必填字段、date/source 不合法、confidence
-/// 取值非法）。502：模型路径下模型不可用或输出无效。
+/// 取值非法）。502：取稿失败、模型不可用或输出无效。
 pub async fn generate(
     State(state): State<Sin90State>,
     headers: HeaderMap,
@@ -161,43 +313,65 @@ pub async fn generate(
     if let Err(r) = state.require_human(&headers) {
         return r;
     }
+    let body = if body.is_empty() {
+        Bytes::from_static(b"{}")
+    } else {
+        body
+    };
     let req: GenerateReq = match parse(&body, "briefing generate request") {
         Ok(b) => b,
         Err(r) => return r,
     };
-    // `confidence` 只认 "verified" / "reported"，其他值 → 400。
-    for it in &req.items {
-        if let Some(c) = &it.confidence {
-            if Confidence::parse(c).is_none() {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    &format!(
-                        "item {} has invalid confidence {c:?}; expected \"verified\" or \"reported\"",
-                        it.id
-                    ),
-                );
-            }
-        }
+    // 保留旧请求的必填字段。自行取稿时，省略日期取本地今天。
+    if req.items.is_some() && (req.date.is_none() || req.source.is_none()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "date and source are required with items",
+        );
     }
-    let inputs: Vec<BriefingItemInput> = req
-        .items
-        .iter()
-        .map(|it| BriefingItemInput {
-            id: it.id.clone(),
-            title: it.title.clone(),
-            description: it.description.clone(),
-            tags: it.tags.clone(),
-            url: it.url.clone(),
-            one_liner: it.one_liner.clone(),
-            domain: it.domain.clone(),
-            confidence: it.confidence.as_deref().and_then(Confidence::parse),
-        })
-        .collect();
-    if let Err(msg) = briefing::validate_request(&req.date, &req.source, &inputs) {
+    let date = req
+        .date
+        .unwrap_or_else(|| jiff::Zoned::now().date().to_string());
+    let date = date.as_str();
+    let source = req.source.as_deref().unwrap_or("mushroom");
+    if let Err(msg) = briefing::validate_request(date, source, &[]) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request", &msg);
     }
-    let date = req.date.as_str();
+
+    let attempt = state.briefing_progress.begin(date);
+    let (inputs, missing) = if let Some(items) = req.items {
+        let inputs = items
+            .into_iter()
+            .map(ItemReq::into_input)
+            .collect::<Result<Vec<_>, _>>();
+        match inputs {
+            Ok(inputs) => (inputs, Vec::new()),
+            Err(msg) => {
+                attempt.failed("invalid_request");
+                return error_response(StatusCode::BAD_REQUEST, "invalid_request", &msg);
+            }
+        }
+    } else {
+        let result = match state.net.as_deref() {
+            Some(net) => briefing_feed::fetch_items(net, date).await,
+            None => {
+                Err("no network client (standalone mode or net capability not granted)".to_owned())
+            }
+        };
+        match result {
+            Ok(issue) => (issue.items, issue.missing),
+            Err(msg) => {
+                attempt.failed("feed_unavailable");
+                return error_response(StatusCode::BAD_GATEWAY, "feed_unavailable", &msg);
+            }
+        }
+    };
+    if let Err(msg) = briefing::validate_request(date, source, &inputs) {
+        attempt.failed("invalid_request");
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request", &msg);
+    }
+    attempt.distilling(&inputs, missing);
 
     // 空请求不调模型 — 存一条 reason = no_new_items 的空简报。
     if inputs.is_empty() {
@@ -208,10 +382,7 @@ pub async fn generate(
             "none".to_string(),
             Some("no_new_items"),
         );
-        if let Err(e) = state.store.save_briefing(&b).await {
-            return map_err(e);
-        }
-        return Json(b).into_response();
+        return save(&state, &attempt, b).await;
     }
 
     // 不萃取模式：请求带 `general` → 按其顺序直接用各条 one_liner，
@@ -224,13 +395,11 @@ pub async fn generate(
             None
         };
         let b = assemble_briefing(date, lines, &inputs, "none".to_string(), reason);
-        if let Err(e) = state.store.save_briefing(&b).await {
-            return map_err(e);
-        }
-        return Json(b).into_response();
+        return save(&state, &attempt, b).await;
     }
 
     let Some(model) = state.model.clone().map(HttpModelPort) else {
+        attempt.failed("model_unavailable");
         return error_response(
             StatusCode::BAD_GATEWAY,
             "model_unavailable",
@@ -241,10 +410,7 @@ pub async fn generate(
         Ok(DistillOutcome::Matched(d)) => {
             let model_name = d.model_id.unwrap_or_else(|| "local".to_string());
             let b = assemble_briefing(date, d.lines, &inputs, model_name, None);
-            if let Err(e) = state.store.save_briefing(&b).await {
-                return map_err(e);
-            }
-            Json(b).into_response()
+            save(&state, &attempt, b).await
         }
         Ok(DistillOutcome::NothingMatched) => {
             let b = assemble_briefing(
@@ -254,20 +420,30 @@ pub async fn generate(
                 "none".to_string(),
                 Some("nothing_matched"),
             );
-            if let Err(e) = state.store.save_briefing(&b).await {
-                return map_err(e);
-            }
-            Json(b).into_response()
+            save(&state, &attempt, b).await
         }
         Err(DistillError::Model(f)) => {
+            attempt.failed("model_unavailable");
             error_response(StatusCode::BAD_GATEWAY, "model_unavailable", f.kind_str())
         }
-        Err(DistillError::BadOutput) => error_response(
-            StatusCode::BAD_GATEWAY,
-            "invalid_output",
-            "model returned invalid JSON; refusing to fall back to raw summaries",
-        ),
+        Err(DistillError::BadOutput) => {
+            attempt.failed("invalid_output");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "invalid_output",
+                "model returned invalid JSON; refusing to fall back to raw summaries",
+            )
+        }
     }
+}
+
+async fn save(state: &Sin90State, attempt: &Attempt<'_>, b: Briefing) -> Response {
+    if let Err(e) = state.store.save_briefing(&b).await {
+        attempt.failed("internal");
+        return map_err(e);
+    }
+    attempt.update("done", |_| {});
+    Json(b).into_response()
 }
 
 /// `GET /briefings/today?date=YYYY-MM-DD` — `date` 必填（Sin90 不猜时区），

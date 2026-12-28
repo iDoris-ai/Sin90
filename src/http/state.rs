@@ -153,6 +153,9 @@ pub struct Sin90State {
     /// starts with `None`; `main.rs` assigns this field directly (it is
     /// `pub`) once the handshake tells it whether a real client exists.
     pub model: Option<Arc<dyn ModelCaller>>,
+    /// Only needed when the caller omits `items`.
+    pub net: Option<Arc<dyn crate::ai::briefing_feed::FeedClient>>,
+    pub(super) briefing_progress: super::briefings::BriefingProgress,
     /// M-2 (2026-09-26 review round 2): the hard wall-clock ceiling every AI
     /// trigger route passes to [`super::ai_runs::with_hard_deadline`] —
     /// defaults to [`super::ai_runs::RUN_HARD_DEADLINE`], but a `pub` field
@@ -177,6 +180,8 @@ impl Sin90State {
             actor_keys: Arc::new(actor_keys),
             ai_runs: SharedRunRegistry::default(),
             model: None,
+            net: None,
+            briefing_progress: Default::default(),
             run_hard_deadline: super::ai_runs::RUN_HARD_DEADLINE,
             player,
         }

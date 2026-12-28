@@ -112,6 +112,7 @@
 #![forbid(unsafe_code)]
 
 pub mod briefing;
+pub mod briefing_feed;
 pub mod classify;
 pub mod decompose;
 pub mod ladder;

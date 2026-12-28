@@ -6,13 +6,14 @@
 # Agent24 的 ME-3 专项已于 2026-09-20 整体收口（T9/ME-3f 黑盒验收合入 main），
 # 进程外挂载的阻塞条件已经解除，见 docs/STATUS.md。
 name: sin90
-version: "0.11.0"
+version: "0.12.0"
 route_namespace: /api/v1/sin90
 event_module: sin90
 data_dir: ~/.agent24/os/sin90/
 
 requires_models: []
-requires_apis: []
+requires_apis: ["https://blog.mushroom.cv"]
+notifies: ["reminder.due"]
 requires_deps: []
 
 # 只写真正用到的（architecture.md「与内核的契约」）。T3.2.1 起加 memory/approval/
@@ -24,7 +25,7 @@ requires_deps: []
 # （design §11.3）。刻意不写 model_access（缺省 local_only，DESIGN-LIFEOS.md §2 #26
 # 的硬约束——J10c 钉住这份文件不出现 `model_access: remote_allowed`；只有测试包 B 的
 # domain-os.remote-allowed.yml 才写它）。
-kernel_capabilities: [events, memory, approval, scheduler, models]
+kernel_capabilities: [events, memory, approval, scheduler, models, net]
 
 impl_kind: out_of_process_provider
 spawn:

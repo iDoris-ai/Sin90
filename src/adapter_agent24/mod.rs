@@ -60,6 +60,7 @@ pub const SIN90_CAPABILITY_PREFIXES: &[&str] = &[
     "_a24/memory/private/",
     "_a24/approval/",
     "_a24/model/",
+    "_a24/net/",
 ];
 
 /// Whether `offer` grants at least one prefix from
@@ -210,10 +211,19 @@ mod tests {
         assert!(provides_any_known_capability(&[
             "_a24/scheduler/".to_string()
         ]));
+        assert!(provides_any_known_capability(&["_a24/net/".to_string()]));
         assert!(!provides_any_known_capability(&[
             "_a24/some-unknown-capability/".to_string()
         ]));
         assert!(!provides_any_known_capability(&[]));
+    }
+
+    #[tokio::test]
+    async fn net_client_requires_the_kernel_offer() {
+        let module = module_with_offer(vec!["_a24/net/".to_string()]).await;
+        assert!(clients::Clients::build(&module).net.is_some());
+        let module = module_with_offer(vec![]).await;
+        assert!(clients::Clients::build(&module).net.is_none());
     }
 
     /// §5.2 point 4 ("常量同值"): the SDK's `EventSinkConfig::default()` is
