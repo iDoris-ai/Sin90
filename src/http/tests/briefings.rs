@@ -4,6 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent24_os_sdk::testing::{fake_kernel, read_request, respond, FakePeer};
 use axum::http::StatusCode;
@@ -720,6 +721,73 @@ fn start_generate(
     tokio::spawn(async move { request.await.unwrap() })
 }
 
+async fn submit(app: &axum::Router, body: Value) -> Value {
+    // Leave the kernel request unanswered until the entire 202 has arrived.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let resp = app
+            .clone()
+            .oneshot(human_req("POST", "/briefings/generate", body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        body_json(resp).await
+    })
+    .await
+    .expect("generate waited for the kernel")
+}
+
+async fn start(app: &axum::Router) {
+    assert_eq!(
+        submit(app, json!({"date": DATE})).await,
+        json!({"date":DATE, "status":"started"})
+    );
+}
+
+async fn terminal(app: &axum::Router, date: &str, expected: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let resp = app
+                .clone()
+                .oneshot(get_req(&format!("/briefings/progress?date={date}")))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let p = body_json(resp).await["progress"].take();
+            assert_eq!(p["date"], date);
+            if !matches!(p["stage"].as_str(), Some("fetching" | "distilling")) {
+                assert_eq!(p["stage"], expected, "{p}");
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("generation did not finish")
+}
+
+async fn cancel(app: &axum::Router, date: &str, expected: &str) {
+    let resp = app
+        .clone()
+        .oneshot(human_req("POST", "/briefings/cancel", json!({"date":date})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!({"date":date, "status":expected})
+    );
+}
+
+async fn today(app: &axum::Router) -> Value {
+    let resp = app
+        .clone()
+        .oneshot(get_req(&format!("/briefings/today?date={DATE}")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    body_json(resp).await
+}
+
 async fn next_call(peer: &mut FakePeer, method: &str) -> Value {
     let call = tokio::time::timeout(std::time::Duration::from_secs(5), read_request(peer))
         .await
@@ -753,7 +821,7 @@ async fn reply_to_model(peer: &mut FakePeer, call: &Value) {
 #[tokio::test]
 async fn generate_without_items_fetches_through_the_kernel() {
     let (app, mut peer) = app_with_kernel().await;
-    let job = start_generate(&app, json!({"date": DATE}));
+    start(&app).await;
     let fetch = next_call(&mut peer, "_a24/net/fetch").await;
     let params = &fetch["params"];
     assert_eq!(params["url"], "https://blog.mushroom.cv/api/mcp");
@@ -790,16 +858,10 @@ async fn generate_without_items_fetches_through_the_kernel() {
         }])
     );
     reply_to_model(&mut peer, &model).await;
-    let resp = job.await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    terminal(&app, DATE, "done").await;
+    let body = today(&app).await;
     assert_eq!(body["items"][0]["sentence"], "提炼。");
     assert_eq!(body["items"][0]["url"], "https://example.com/w1");
-    let today = app
-        .oneshot(get_req(&format!("/briefings/today?date={DATE}")))
-        .await
-        .unwrap();
-    assert_eq!(body_json(today).await, body);
 }
 
 #[tokio::test]
@@ -818,7 +880,10 @@ async fn generate_with_items_still_works() {
 async fn progress_reports_the_stages() {
     let (app, mut peer) = app_with_kernel().await;
     assert!(progress(&app).await.is_null());
-    let job = start_generate(&app, json!({"date": DATE, "source":"mushroom"}));
+    assert_eq!(
+        submit(&app, json!({"date":DATE, "source":"mushroom"})).await["status"],
+        "started"
+    );
     let fetch = next_call(&mut peer, "_a24/net/fetch").await;
     let p = progress(&app).await;
     assert_eq!(p["stage"], "fetching");
@@ -850,8 +915,7 @@ async fn progress_reports_the_stages() {
     );
     assert_eq!(p["missing"], json!(["markets", "world"]));
     reply_to_model(&mut peer, &model).await;
-    assert_eq!(job.await.unwrap().status(), StatusCode::OK);
-    let p = progress(&app).await;
+    let p = terminal(&app, DATE, "done").await;
     assert_eq!(p["stage"], "done");
     assert!(p["error"].is_null());
     assert_eq!(p["total"], 4);
@@ -860,11 +924,8 @@ async fn progress_reports_the_stages() {
 #[tokio::test]
 async fn missing_net_handle_returns_feed_unavailable() {
     let (app, caller) = app_with_model(Ok(ok_reply("{}"))).await;
-    let resp = start_generate(&app, json!({"date": DATE})).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(body_json(resp).await["error"]["code"], "feed_unavailable");
-    let p = progress(&app).await;
-    assert_eq!(p["stage"], "failed");
+    start(&app).await;
+    let p = terminal(&app, DATE, "failed").await;
     assert_eq!(p["error"], "feed_unavailable");
     assert_eq!(caller.calls.load(Ordering::SeqCst), 0);
 }
@@ -872,7 +933,7 @@ async fn missing_net_handle_returns_feed_unavailable() {
 #[tokio::test]
 async fn a_day_without_items_is_empty_but_feed_errors_do_not_overwrite_it() {
     let (app, mut peer) = app_with_kernel().await;
-    let job = start_generate(&app, json!({"date":DATE}));
+    start(&app).await;
     let fetch = next_call(&mut peer, "_a24/net/fetch").await;
     respond(
         &mut peer,
@@ -880,7 +941,8 @@ async fn a_day_without_items_is_empty_but_feed_errors_do_not_overwrite_it() {
         json!({"status":200,"body":issue(json!([]), Value::Null)}),
     )
     .await;
-    let empty = body_json(job.await.unwrap()).await;
+    terminal(&app, DATE, "done").await;
+    let empty = today(&app).await;
     assert_eq!(empty["reason"], "no_new_items");
     for reply in [
         json!({"status":503,"body":"unavailable"}),
@@ -889,19 +951,15 @@ async fn a_day_without_items_is_empty_but_feed_errors_do_not_overwrite_it() {
         json!({"status":200,"body":r#"{"result":{"content":[]}}"#}),
         json!({"status":200,"body":r#"{"result":{"content":[{"text":"invalid"}]}}"#}),
     ] {
-        let job = start_generate(&app, json!({"date":DATE}));
+        start(&app).await;
         let fetch = next_call(&mut peer, "_a24/net/fetch").await;
         respond(&mut peer, &fetch, reply).await;
-        let resp = job.await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(body_json(resp).await["error"]["code"], "feed_unavailable");
-        assert_eq!(progress(&app).await["stage"], "failed");
+        assert_eq!(
+            terminal(&app, DATE, "failed").await["error"],
+            "feed_unavailable"
+        );
     }
-    let today = app
-        .oneshot(get_req(&format!("/briefings/today?date={DATE}")))
-        .await
-        .unwrap();
-    assert_eq!(body_json(today).await, empty);
+    assert_eq!(today(&app).await, empty);
 }
 
 #[tokio::test]
@@ -932,14 +990,14 @@ async fn invalid_or_unauthorized_generate_does_not_start_fetching() {
 #[tokio::test]
 async fn earlier_fetch_cannot_overwrite_newer_progress() {
     let (app, mut peer) = app_with_kernel().await;
-    let job = start_generate(&app, json!({"date":DATE}));
+    start(&app).await;
     let fetch = next_call(&mut peer, "_a24/net/fetch").await;
     let newer = start_generate(&app, generate_body("2026-12-05", vec![]))
         .await
         .unwrap();
     assert_eq!(newer.status(), StatusCode::OK);
     respond(&mut peer, &fetch, json!({"status":500, "body":""})).await;
-    assert_eq!(job.await.unwrap().status(), StatusCode::BAD_GATEWAY);
+    terminal(&app, DATE, "failed").await;
     let p = progress(&app).await;
     assert_eq!(p["date"], "2026-12-05");
     assert_eq!(p["stage"], "done");
@@ -949,7 +1007,7 @@ async fn earlier_fetch_cannot_overwrite_newer_progress() {
 async fn kernel_rejection_is_feed_unavailable_without_exposing_rpc_details() {
     let (app, mut peer) = app_with_kernel().await;
     let before = jiff::Zoned::now().date().to_string();
-    let job = start_generate(&app, json!({}));
+    let ack = submit(&app, json!({})).await;
     let fetch = next_call(&mut peer, "_a24/net/fetch").await;
     let after = jiff::Zoned::now().date().to_string();
     let body: Value = serde_json::from_str(fetch["params"]["body"].as_str().unwrap()).unwrap();
@@ -963,21 +1021,155 @@ async fn kernel_rejection_is_feed_unavailable_without_exposing_rpc_details() {
         "private detail",
     )
     .await;
-    let resp = job.await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-    let error = body_json(resp).await;
-    assert_eq!(error["error"]["code"], "feed_unavailable");
+    assert_eq!(&ack["date"], date);
+    let error = terminal(&app, date.as_str().unwrap(), "failed").await;
+    assert_eq!(error["error"], "feed_unavailable");
     assert!(!error.to_string().contains("private detail"));
 }
 
 #[tokio::test]
-async fn cancelled_generate_does_not_stay_fetching() {
+async fn duplicate_requests_share_one_fetch_and_one_model_call() {
     let (app, mut peer) = app_with_kernel().await;
-    let job = start_generate(&app, json!({"date":DATE}));
+    let (a, b) = tokio::join!(
+        submit(&app, json!({"date":DATE})),
+        submit(&app, json!({"date":DATE}))
+    );
+    let mut statuses = [a["status"].as_str().unwrap(), b["status"].as_str().unwrap()];
+    statuses.sort();
+    assert_eq!(statuses, ["running", "started"]);
+    let fetch = next_call(&mut peer, "_a24/net/fetch").await;
+    respond(
+        &mut peer,
+        &fetch,
+        json!({"status":200,"body":issue(json!([feed_item("w1","world")]), json!([]))}),
+    )
+    .await;
+    let model = next_call(&mut peer, "_a24/model/complete").await;
+    assert_eq!(
+        submit(&app, json!({"date":DATE})).await,
+        json!({"date":DATE,"status":"running"})
+    );
+    reply_to_model(&mut peer, &model).await;
+    terminal(&app, DATE, "done").await;
+    cancel(&app, DATE, "not_running").await;
+    assert_eq!(progress(&app).await["stage"], "done");
+}
+
+#[tokio::test]
+async fn async_model_failure_preserves_original_error_code() {
+    let (app, mut peer) = app_with_kernel().await;
+    start(&app).await;
+    let fetch = next_call(&mut peer, "_a24/net/fetch").await;
+    respond(
+        &mut peer,
+        &fetch,
+        json!({"status":200,"body":issue(json!([feed_item("w1","world")]), json!([]))}),
+    )
+    .await;
+    let model = next_call(&mut peer, "_a24/model/complete").await;
+    agent24_os_sdk::testing::respond_error(
+        &mut peer,
+        &model,
+        -32003,
+        "forbidden",
+        "private detail",
+    )
+    .await;
+    let p = terminal(&app, DATE, "failed").await;
+    assert_eq!(p["error"], "model_unavailable");
+    assert!(!p.to_string().contains("private detail"));
+}
+
+#[tokio::test]
+async fn cancel_is_date_scoped_human_only_and_idempotent() {
+    let (app, mut peer) = app_with_kernel().await;
+    start(&app).await;
     next_call(&mut peer, "_a24/net/fetch").await;
-    job.abort();
-    assert!(job.await.unwrap_err().is_cancelled());
-    let p = progress(&app).await;
-    assert_eq!(p["stage"], "failed");
-    assert_eq!(p["error"], "cancelled");
+    let denied = app
+        .clone()
+        .oneshot(automation_req(
+            "POST",
+            "/briefings/cancel",
+            json!({"date":DATE}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    for body in [json!({}), json!({"date":"2026-02-30"})] {
+        let resp = app
+            .clone()
+            .oneshot(human_req("POST", "/briefings/cancel", body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    cancel(&app, "2026-12-05", "not_running").await;
+    assert_eq!(progress(&app).await["stage"], "fetching");
+    cancel(&app, DATE, "cancelled").await;
+    cancel(&app, DATE, "not_running").await;
+    assert_eq!(
+        terminal(&app, DATE, "cancelled").await["error"],
+        "cancelled"
+    );
+    let resp = app
+        .clone()
+        .oneshot(get_req(&format!("/briefings/today?date={DATE}")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let retry = start_generate(&app, generate_body(DATE, vec![]))
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(progress(&app).await["stage"], "done");
+}
+
+#[tokio::test]
+async fn cancel_during_distillation_keeps_the_previous_issue() {
+    let (app, mut peer) = app_with_kernel().await;
+    let original = body_json(
+        start_generate(&app, generate_body(DATE, vec![]))
+            .await
+            .unwrap(),
+    )
+    .await;
+    start(&app).await;
+    let fetch = next_call(&mut peer, "_a24/net/fetch").await;
+    respond(
+        &mut peer,
+        &fetch,
+        json!({"status":200,"body":issue(json!([feed_item("w1","world")]), json!([]))}),
+    )
+    .await;
+    let model = next_call(&mut peer, "_a24/model/complete").await;
+    cancel(&app, DATE, "cancelled").await;
+    reply_to_model(&mut peer, &model).await;
+    terminal(&app, DATE, "cancelled").await;
+    assert_eq!(today(&app).await, original);
+}
+
+#[tokio::test]
+async fn startup_cancels_interrupted_runs_and_fences_late_saves() {
+    let store = Sin90Store::open_memory().await.unwrap();
+    assert!(store.begin_briefing(DATE, "old").await.unwrap());
+    assert!(store.distilling_briefing("old", 0, &[], &[]).await.unwrap());
+    assert!(store.begin_briefing("2026-12-05", "fetch").await.unwrap());
+    store.initialize_data().await.unwrap();
+    let state = Sin90State::new(
+        store.clone(),
+        Arc::new(RecordingSink::default()),
+        ActorKeys {
+            human: HUMAN.into(),
+            automation: AUTOMATION.into(),
+        },
+    );
+    let app = router(state, false);
+    terminal(&app, DATE, "cancelled").await;
+    terminal(&app, "2026-12-05", "cancelled").await;
+    let retry = start_generate(&app, generate_body(DATE, vec![]))
+        .await
+        .unwrap();
+    let b = serde_json::from_value(body_json(retry).await).unwrap();
+    assert!(!store.finish_briefing("old", &b).await.unwrap());
+    assert_eq!(progress(&app).await["stage"], "done");
 }

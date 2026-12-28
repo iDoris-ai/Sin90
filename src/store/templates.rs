@@ -110,6 +110,7 @@ pub(super) fn template_description(id: &str, lang: &str) -> Option<Value> {
 impl Sin90Store {
     /// Called once at service startup, before accepting requests or starting the pump.
     pub async fn initialize_data(&self) -> Result<()> {
+        self.cancel_interrupted_briefings().await?;
         self.get_review_settings().await?;
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let empty = empty_for_autoload(&mut tx).await?;

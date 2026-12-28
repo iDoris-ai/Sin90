@@ -1,32 +1,10 @@
-//! 「耳机里的日报」路由。省略 `items` 时经内核取稿，显式传入（含空数组）
-//! 时直接沿用请求内的条目。
-//!
-//! - `GET /briefings/progress` — 最近一次生成的进度（仅内存）。
-//! - `POST /briefings/generate` — 校验请求体 → 一次
-//!   [`crate::ai::briefing::distill`]（local_only 的引擎梯塌缩成唯一的
-//!   `Model(Local)` 步）→ 覆盖写入当天简报 → 200 返回与 `today` 同形的对象。
-//! - `GET /briefings/today?date=YYYY-MM-DD` — 读当天简报；没有 → 404
-//!   `{"error":"no_briefing","date":"…"}`。
-//! - `POST /briefings/heard` — 把若干条目标为已听（未知 id 忽略），返回更新后的对象。
-//!
-//! 空 `items` 不调模型：`reason` 为 `"no_new_items"`；模型返回但没有任何
-//! 条目存活校验 → `"nothing_matched"`。模型不可用 / 输出不是合法 JSON →
-//! 按现有 AI 路由的错误约定返回 502 错误信封，绝不回退成念摘要。
-//!
-//! 请求体可选新字段（博客 `get_daily_briefing`，老请求不变）：每个 item 可带
-//! `one_liner` / `domain` / `confidence`（`verified`|`reported`，其他值 → 400），
-//! 顶层可带 `general`（id 数组）。带 `general` 走不萃取模式：按 `general`
-//! 顺序直接用各条 `one_liner`，不调模型，`model` 记 `"none"`；不带走模型萃取。
-//!
-//! 两种模式都过同一套上限（`ai::briefing::enforce_limits`）：world 条目每句
-//! ≤30 字、最多 10 条，其他每句 ≤50 字、最多 10 条，总 ≤20 条、≤900 字。
-//!
-//! Actor 门：`generate`/`heard` 与现有直写路由同档，必须 human key
-//! （`require_human`；automation key 收到同样的 403 拒绝）；`today` 是纯读，
-//! 与 `progress` 都不设门（同 `GET /tasks`）。
+//! 每日简报。省略 items 时先登记任务并返回 202，取稿与模型调用在后台执行。
+//! 显式传入 items（含空数组）的旧内核需要同步的 200 简报或错误信封。
+//! progress 可按日期查询，done 后用 today 读取。cancel 终止该日期的生成。
+//! generate、cancel、heard 要求 human key，progress 和 today 为纯读。
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -35,11 +13,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::oneshot;
 
 use crate::ai::briefing::{self, BriefingItemInput, Confidence, DistillError, DistillOutcome};
 use crate::ai::briefing_feed;
 use crate::core;
-use crate::store::{Briefing, BriefingItem};
+use crate::store::briefings::DomainCount;
+use crate::store::{Briefing, BriefingItem, Sin90Store};
 
 use super::state::{HttpModelPort, Sin90State};
 use super::{error_response, map_err, parse};
@@ -116,119 +96,105 @@ impl ItemReq {
     }
 }
 
-/// Only the latest attempt is visible. An older request can still finish
-/// after a new one starts, so each writer checks its generation.
+/// SQLite owns admission and publication. These senders only wake workers
+/// so a cancellation also drops any pending kernel RPC promptly.
 #[derive(Clone, Default)]
-pub(super) struct BriefingProgress(Arc<Mutex<Option<Progress>>>);
+pub(super) struct BriefingCancellations(Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>);
 
-struct Progress {
-    generation: u64,
-    date: String,
-    stage: &'static str,
-    started: Instant,
-    stage_started: Instant,
-    total: Option<usize>,
-    by_domain: Vec<(String, usize)>,
-    missing: Vec<String>,
-    error: Option<&'static str>,
-}
-
-struct Attempt<'a> {
-    latest: &'a BriefingProgress,
-    generation: u64,
-}
-
-impl BriefingProgress {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Progress>> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn begin(&self, date: &str) -> Attempt<'_> {
-        let mut slot = self.lock();
-        let generation = slot.as_ref().map_or(1, |p| p.generation.wrapping_add(1));
-        let now = Instant::now();
-        *slot = Some(Progress {
-            generation,
-            date: date.to_owned(),
-            stage: "fetching",
-            started: now,
-            stage_started: now,
-            total: None,
-            by_domain: Vec::new(),
-            missing: Vec::new(),
-            error: None,
-        });
-        Attempt {
-            latest: self,
-            generation,
-        }
+impl BriefingCancellations {
+    fn remove(&self, id: &str) -> Option<oneshot::Sender<()>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(id)
     }
 }
 
-impl Attempt<'_> {
-    fn update(&self, stage: &'static str, change: impl FnOnce(&mut Progress)) {
-        let mut slot = self.latest.lock();
-        if let Some(p) = slot
-            .as_mut()
-            .filter(|p| p.generation == self.generation && p.stage != "done" && p.stage != "failed")
-        {
-            p.stage = stage;
-            p.stage_started = Instant::now();
-            change(p);
-        }
+struct Attempt {
+    id: String,
+    store: Sin90Store,
+    cancellations: BriefingCancellations,
+    finished: bool,
+}
+
+impl Attempt {
+    fn register(state: &Sin90State) -> (Self, oneshot::Receiver<()>) {
+        let id = core::ulid();
+        let (tx, rx) = oneshot::channel();
+        let cancellations = state.briefing_cancellations.clone();
+        cancellations
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone(), tx);
+        (
+            Self {
+                id,
+                store: state.store.clone(),
+                cancellations,
+                finished: false,
+            },
+            rx,
+        )
     }
 
-    fn distilling(&self, items: &[BriefingItemInput], missing: Vec<String>) {
-        self.update("distilling", |p| {
-            p.total = Some(items.len());
-            p.missing = missing;
-            for item in items {
-                let key = item
-                    .domain
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("other");
-                if let Some((_, count)) = p.by_domain.iter_mut().find(|(name, _)| name == key) {
-                    *count += 1;
-                } else {
-                    p.by_domain.push((key.to_owned(), 1));
-                }
-            }
-        });
-    }
-
-    fn failed(&self, code: &'static str) {
-        self.update("failed", |p| p.error = Some(code));
+    fn finish(mut self) {
+        self.finished = true;
     }
 }
 
-impl Drop for Attempt<'_> {
+impl Drop for Attempt {
     fn drop(&mut self) {
-        // A disconnected caller may cancel generate while fetching, distilling or saving.
-        self.failed("cancelled");
+        self.cancellations.remove(&self.id);
+        // A synchronous caller may disconnect, or a worker may unwind.
+        // Startup also handles an interrupted runtime or process.
+        if !self.finished {
+            let store = self.store.clone();
+            let id = self.id.clone();
+            tokio::spawn(async move {
+                let _ = store.cancel_briefing(None, Some(&id)).await;
+            });
+        }
     }
 }
 
-pub async fn progress(State(state): State<Sin90State>) -> Json<serde_json::Value> {
-    let slot = state.briefing_progress.lock();
-    let progress = slot.as_ref().map(|p| {
-        let now = Instant::now();
-        json!({
-            "date": p.date,
-            "stage": p.stage,
-            "elapsed_ms": (now - p.started).as_millis(),
-            "stage_elapsed_ms": (now - p.stage_started).as_millis(),
-            "total": p.total,
-            "by_domain": p.by_domain.iter().map(|(domain, count)| json!({
-                "domain": domain,
-                "count": count,
-            })).collect::<Vec<_>>(),
-            "missing": p.missing,
-            "error": p.error,
-        })
-    });
-    Json(json!({ "progress": progress }))
+pub async fn progress(State(state): State<Sin90State>, Query(q): Query<TodayQuery>) -> Response {
+    if let Some(date) = &q.date {
+        if core::canonical_iso_date(date).is_none() {
+            return bad_date(date);
+        }
+    }
+    match state.store.briefing_progress(q.date.as_deref()).await {
+        Ok(progress) => Json(json!({ "progress": progress })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelReq {
+    date: String,
+}
+
+pub async fn cancel(State(state): State<Sin90State>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = state.require_human(&headers) {
+        return r;
+    }
+    let req: CancelReq = match parse(&body, "briefing cancel request") {
+        Ok(req) => req,
+        Err(r) => return r,
+    };
+    if core::canonical_iso_date(&req.date).is_none() {
+        return bad_date(&req.date);
+    }
+    let status = match state.store.cancel_briefing(Some(&req.date), None).await {
+        Ok(Some(id)) => {
+            if let Some(tx) = state.briefing_cancellations.remove(&id) {
+                let _ = tx.send(());
+            }
+            "cancelled"
+        }
+        Ok(None) => "not_running",
+        Err(e) => return map_err(e),
+    };
+    Json(json!({"date": req.date, "status": status})).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,12 +265,8 @@ fn assemble_briefing(
     }
 }
 
-/// `POST /briefings/generate` — 生成并覆盖当天的简报（human key，与直写路由
-/// 同档）。200 返回与 `today` 同形的对象；`items` 为空时 `reason` 是
-/// `"no_new_items"`（不调模型）或 `"nothing_matched"`。带 `general` 走不萃取
-/// 模式：按 `general` 顺序用各条 `one_liner`，不调模型，`model` 记 `"none"`。
-/// 400：请求体非法（超 50 条、缺必填字段、date/source 不合法、confidence
-/// 取值非法）。502：取稿失败、模型不可用或输出无效。
+/// The legacy kernel treats every 2xx as done and forwards the body verbatim.
+/// Only callers omitting items can accept a 202 acknowledgement.
 pub async fn generate(
     State(state): State<Sin90State>,
     headers: HeaderMap,
@@ -333,117 +295,200 @@ pub async fn generate(
     let date = req
         .date
         .unwrap_or_else(|| jiff::Zoned::now().date().to_string());
-    let date = date.as_str();
     let source = req.source.as_deref().unwrap_or("mushroom");
-    if let Err(msg) = briefing::validate_request(date, source, &[]) {
+    let inputs = match req
+        .items
+        .map(|items| {
+            items
+                .into_iter()
+                .map(ItemReq::into_input)
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+    {
+        Ok(inputs) => inputs,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "invalid_request", &msg),
+    };
+    if let Err(msg) =
+        briefing::validate_request(&date, source, inputs.as_deref().unwrap_or_default())
+    {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request", &msg);
     }
 
-    let attempt = state.briefing_progress.begin(date);
-    let (inputs, missing) = if let Some(items) = req.items {
-        let inputs = items
-            .into_iter()
-            .map(ItemReq::into_input)
-            .collect::<Result<Vec<_>, _>>();
-        match inputs {
-            Ok(inputs) => (inputs, Vec::new()),
-            Err(msg) => {
-                attempt.failed("invalid_request");
-                return error_response(StatusCode::BAD_REQUEST, "invalid_request", &msg);
+    let (attempt, cancelled) = Attempt::register(&state);
+    match state.store.begin_briefing(&date, &attempt.id).await {
+        Err(e) => return map_err(e),
+        Ok(false) => {
+            attempt.finish();
+            if inputs.is_some() {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "already_running",
+                    "briefing already running for this date",
+                );
             }
+            return accepted(&date, "running");
         }
-    } else {
-        let result = match state.net.as_deref() {
-            Some(net) => briefing_feed::fetch_items(net, date).await,
-            None => {
-                Err("no network client (standalone mode or net capability not granted)".to_owned())
-            }
+        Ok(true) => {}
+    }
+
+    let acknowledgement = inputs.is_none().then(|| accepted(&date, "started"));
+    let job = async move {
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => Err(GenerateError::cancelled()),
+            result = produce(&state, &attempt.id, &date, inputs, req.general) => result,
         };
-        match result {
-            Ok(issue) => (issue.items, issue.missing),
-            Err(msg) => {
-                attempt.failed("feed_unavailable");
-                return error_response(StatusCode::BAD_GATEWAY, "feed_unavailable", &msg);
-            }
+        if let Err(error) = &result {
+            // A committed cancellation is already terminal and cannot be overwritten.
+            state.store.fail_briefing(&attempt.id, error.code).await?;
         }
+        attempt.finish();
+        result
     };
-    if let Err(msg) = briefing::validate_request(date, source, &inputs) {
-        attempt.failed("invalid_request");
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request", &msg);
+    if let Some(response) = acknowledgement {
+        tokio::spawn(job);
+        return response;
     }
-    attempt.distilling(&inputs, missing);
+    match job.await {
+        Ok(b) => Json(b).into_response(),
+        Err(e) => error_response(e.status, e.code, &e.message),
+    }
+}
 
-    // 空请求不调模型 — 存一条 reason = no_new_items 的空简报。
-    if inputs.is_empty() {
-        let b = assemble_briefing(
-            date,
-            Vec::new(),
-            &inputs,
-            "none".to_string(),
-            Some("no_new_items"),
-        );
-        return save(&state, &attempt, b).await;
+fn accepted(date: &str, status: &str) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"date": date, "status": status})),
+    )
+        .into_response()
+}
+
+struct GenerateError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl GenerateError {
+    fn upstream(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            code,
+            message: message.into(),
+        }
     }
 
-    // 不萃取模式：请求带 `general` → 按其顺序直接用各条 one_liner，
-    // 不调模型（model 记 "none"），同样过 enforce_limits 上限。
-    if let Some(general) = &req.general {
-        let lines = briefing::general_lines(general, &inputs);
-        let reason = if lines.is_empty() {
-            Some("nothing_matched")
-        } else {
-            None
-        };
-        let b = assemble_briefing(date, lines, &inputs, "none".to_string(), reason);
-        return save(&state, &attempt, b).await;
-    }
-
-    let Some(model) = state.model.clone().map(HttpModelPort) else {
-        attempt.failed("model_unavailable");
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            "model_unavailable",
-            "no model port (standalone mode or models capability not granted)",
-        );
-    };
-    match briefing::distill(&inputs, &model).await {
-        Ok(DistillOutcome::Matched(d)) => {
-            let model_name = d.model_id.unwrap_or_else(|| "local".to_string());
-            let b = assemble_briefing(date, d.lines, &inputs, model_name, None);
-            save(&state, &attempt, b).await
-        }
-        Ok(DistillOutcome::NothingMatched) => {
-            let b = assemble_briefing(
-                date,
-                Vec::new(),
-                &inputs,
-                "none".to_string(),
-                Some("nothing_matched"),
-            );
-            save(&state, &attempt, b).await
-        }
-        Err(DistillError::Model(f)) => {
-            attempt.failed("model_unavailable");
-            error_response(StatusCode::BAD_GATEWAY, "model_unavailable", f.kind_str())
-        }
-        Err(DistillError::BadOutput) => {
-            attempt.failed("invalid_output");
-            error_response(
-                StatusCode::BAD_GATEWAY,
-                "invalid_output",
-                "model returned invalid JSON; refusing to fall back to raw summaries",
-            )
+    fn cancelled() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "cancelled",
+            message: "briefing cancelled".into(),
         }
     }
 }
 
-async fn save(state: &Sin90State, attempt: &Attempt<'_>, b: Briefing) -> Response {
-    if let Err(e) = state.store.save_briefing(&b).await {
-        attempt.failed("internal");
-        return map_err(e);
+impl From<crate::store::StoreError> for GenerateError {
+    fn from(_: crate::store::StoreError) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "internal",
+            message: "store error".into(),
+        }
     }
-    attempt.update("done", |_| {});
-    Json(b).into_response()
+}
+
+fn domain_counts(items: &[BriefingItemInput]) -> Vec<DomainCount> {
+    let mut counts: Vec<DomainCount> = Vec::new();
+    for item in items {
+        let domain = item
+            .domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("other");
+        if let Some(entry) = counts.iter_mut().find(|entry| entry.domain == domain) {
+            entry.count += 1;
+        } else {
+            counts.push(DomainCount {
+                domain: domain.to_owned(),
+                count: 1,
+            });
+        }
+    }
+    counts
+}
+
+async fn produce(
+    state: &Sin90State,
+    id: &str,
+    date: &str,
+    inputs: Option<Vec<BriefingItemInput>>,
+    general: Option<Vec<String>>,
+) -> Result<Briefing, GenerateError> {
+    let (inputs, missing) = if let Some(items) = inputs {
+        (items, Vec::new())
+    } else {
+        let net = state
+            .net
+            .as_deref()
+            .ok_or_else(|| GenerateError::upstream("feed_unavailable", "no network client"))?;
+        let issue = briefing_feed::fetch_items(net, date)
+            .await
+            .map_err(|msg| GenerateError::upstream("feed_unavailable", msg))?;
+        briefing::validate_request(date, "mushroom", &issue.items)
+            .map_err(|msg| GenerateError::upstream("feed_unavailable", msg))?;
+        (issue.items, issue.missing)
+    };
+    if !state
+        .store
+        .distilling_briefing(id, inputs.len(), &domain_counts(&inputs), &missing)
+        .await?
+    {
+        return Err(GenerateError::cancelled());
+    }
+    let (lines, model) = if inputs.is_empty() {
+        (Vec::new(), "none".to_string())
+    } else if let Some(general) = general {
+        (
+            briefing::general_lines(&general, &inputs),
+            "none".to_string(),
+        )
+    } else {
+        let model = state.model.clone().map(HttpModelPort).ok_or_else(|| {
+            GenerateError::upstream(
+                "model_unavailable",
+                "no model port (standalone mode or models capability not granted)",
+            )
+        })?;
+        match briefing::distill(&inputs, &model).await {
+            Ok(DistillOutcome::Matched(d)) => {
+                (d.lines, d.model_id.unwrap_or_else(|| "local".to_string()))
+            }
+            Ok(DistillOutcome::NothingMatched) => (Vec::new(), "none".to_string()),
+            Err(DistillError::Model(f)) => {
+                return Err(GenerateError::upstream("model_unavailable", f.kind_str()))
+            }
+            Err(DistillError::BadOutput) => {
+                return Err(GenerateError::upstream(
+                    "invalid_output",
+                    "model returned invalid JSON; refusing to fall back to raw summaries",
+                ))
+            }
+        }
+    };
+    let reason = if inputs.is_empty() {
+        Some("no_new_items")
+    } else if lines.is_empty() {
+        Some("nothing_matched")
+    } else {
+        None
+    };
+    let b = assemble_briefing(date, lines, &inputs, model, reason);
+    if !state.store.finish_briefing(id, &b).await? {
+        return Err(GenerateError::cancelled());
+    }
+    Ok(b)
 }
 
 /// `GET /briefings/today?date=YYYY-MM-DD` — `date` 必填（Sin90 不猜时区），

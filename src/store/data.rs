@@ -180,7 +180,11 @@ impl Sin90Store {
             }
         }
         for (table, rows) in &backup.tables {
-            if table == "sin90_outbox" || table == "sin90_attention_watermark" {
+            // A restored backup has no corresponding live generation tasks.
+            if matches!(
+                table.as_str(),
+                "sin90_outbox" | "sin90_attention_watermark" | "sin90_briefing_runs"
+            ) {
                 continue;
             }
             let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")

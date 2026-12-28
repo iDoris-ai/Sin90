@@ -155,7 +155,7 @@ pub struct Sin90State {
     pub model: Option<Arc<dyn ModelCaller>>,
     /// Only needed when the caller omits `items`.
     pub net: Option<Arc<dyn crate::ai::briefing_feed::FeedClient>>,
-    pub(super) briefing_progress: super::briefings::BriefingProgress,
+    pub(super) briefing_cancellations: super::briefings::BriefingCancellations,
     /// M-2 (2026-09-26 review round 2): the hard wall-clock ceiling every AI
     /// trigger route passes to [`super::ai_runs::with_hard_deadline`] —
     /// defaults to [`super::ai_runs::RUN_HARD_DEADLINE`], but a `pub` field
@@ -181,7 +181,7 @@ impl Sin90State {
             ai_runs: SharedRunRegistry::default(),
             model: None,
             net: None,
-            briefing_progress: Default::default(),
+            briefing_cancellations: Default::default(),
             run_hard_deadline: super::ai_runs::RUN_HARD_DEADLINE,
             player,
         }

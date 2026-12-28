@@ -46,6 +46,16 @@ docs/STATUS.md       今天能做什么/不能做什么，以及怎么自己核�
 docs/DEVELOPMENT.md  开发建议
 ```
 
+## 每日简报
+
+Sin90 0.12.1 要求 Agent24 ≥ 0.7.15。桌面用 human 身份向
+`POST /api/v1/sin90/briefings/generate` 提交 `{}` 或 `{"date":"2026-12-28"}`。
+收到 202 后，用返回的日期轮询 `GET /api/v1/sin90/briefings/progress?date=YYYY-MM-DD`。
+当 `progress.stage` 为 `done`，再读 `GET /api/v1/sin90/briefings/today?date=YYYY-MM-DD`。
+遇到 `failed` 或 `cancelled` 停止轮询。「取消」按钮调用 `POST /api/v1/sin90/briefings/cancel`，请求体为 `{"date":"2026-12-28"}`。
+
+[桌面对接说明](docs/design/briefing/README.md#桌面对接)列出字段、错误码及带 `items` 的同步兼容方式。
+
 ## 安装发布包
 
 正式 Release 最终有 4 个平台的包，外加一份 `SHA256SUMS`。推送 `vX.Y.Z` tag 时 CI 只上传 Linux 包，校验和只覆盖这些文件；已签名公证的 macOS 包由维护者随后上传，并更新 `SHA256SUMS`：

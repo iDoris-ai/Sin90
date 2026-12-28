@@ -235,12 +235,13 @@ pub fn router(state: Sin90State, mounted: bool) -> axum::Router {
         // `/ai/propose` above.
         .route("/ai/summarize", post(ai_summarize::trigger_summarize))
         .route("/ai/runs/{run_id}", get(ai_runs::get_ai_run))
-        // New (issue #102, 简报 P0): briefing generate/heard require the
+        // New (issue #102, 简报 P0): briefing generate/cancel/heard require the
         // HUMAN key like `POST /areas` (NOT `require_any_actor` like the
         // `/ai/*` triggers above — an automation key must not write briefings);
         // `today` and `progress` are ungated like `GET /tasks`; registered
         // in both standalone and mounted mode.
         .route("/briefings/generate", post(briefings::generate))
+        .route("/briefings/cancel", post(briefings::cancel))
         .route("/briefings/progress", get(briefings::progress))
         .route("/briefings/today", get(briefings::today))
         .route("/briefings/heard", post(briefings::heard))
