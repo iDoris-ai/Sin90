@@ -53,10 +53,164 @@ fn row_to_briefing(row: &sqlx::sqlite::SqliteRow) -> Result<Briefing> {
     })
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DomainCount {
+    pub domain: String,
+    pub count: usize,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BriefingProgress {
+    date: String,
+    stage: String,
+    elapsed_ms: i64,
+    stage_elapsed_ms: i64,
+    total: Option<i64>,
+    by_domain: Vec<DomainCount>,
+    missing: Vec<String>,
+    error: Option<String>,
+}
+
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
 impl Sin90Store {
-    /// Insert or OVERWRITE the briefing for `b.date` (same-day regenerate:
-    /// the whole row, including every item's `heard` flag, is replaced).
+    /// Atomically claim this date before acknowledging the request. A retry
+    /// replaces only a terminal row. Every subsequent write checks run_id.
+    pub(crate) async fn begin_briefing(&self, date: &str, id: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT OR REPLACE INTO sin90_briefing_runs (date, run_id, stage, started_ms, stage_ms)
+             SELECT ?1, ?2, 'fetching', ?3, ?3 WHERE NOT EXISTS (
+                 SELECT 1 FROM sin90_briefing_runs
+                 WHERE date = ?1 AND stage IN ('fetching', 'distilling')
+             )",
+        )
+        .bind(date)
+        .bind(id)
+        .bind(now_ms())
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn distilling_briefing(
+        &self,
+        id: &str,
+        total: usize,
+        counts: &[DomainCount],
+        missing: &[String],
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE sin90_briefing_runs SET stage = 'distilling', stage_ms = ?,
+             total = ?, by_domain = ?, missing = ? WHERE run_id = ? AND stage = 'fetching'",
+        )
+        .bind(now_ms())
+        .bind(total as i64)
+        .bind(serde_json::to_string(counts)?)
+        .bind(serde_json::to_string(missing)?)
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn fail_briefing(&self, id: &str, code: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE sin90_briefing_runs SET stage = 'failed', stage_ms = ?, error = ?
+             WHERE run_id = ? AND stage IN ('fetching', 'distilling')",
+        )
+        .bind(now_ms())
+        .bind(code)
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// By date for the cancel button, by id for a dropped handler. Only
+    /// startup (before serving HTTP) cancels all unfinished attempts.
+    pub(crate) async fn cancel_briefing(
+        &self,
+        date: Option<&str>,
+        id: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "UPDATE sin90_briefing_runs SET stage = 'cancelled', stage_ms = ?1, error = 'cancelled'
+             WHERE (?2 IS NULL OR date = ?2) AND (?3 IS NULL OR run_id = ?3)
+             AND stage IN ('fetching', 'distilling') RETURNING run_id",
+        )
+        .bind(now_ms())
+        .bind(date)
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await?)
+    }
+
+    pub(super) async fn cancel_interrupted_briefings(&self) -> Result<()> {
+        self.cancel_briefing(None, None).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn briefing_progress(
+        &self,
+        date: Option<&str>,
+    ) -> Result<Option<BriefingProgress>> {
+        let row = sqlx::query(
+            "SELECT * FROM sin90_briefing_runs WHERE ?1 IS NULL OR date = ?1
+             ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(date)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let now = now_ms();
+        let stage: String = row.get("stage");
+        let stage_ms: i64 = row.get("stage_ms");
+        let end = if matches!(stage.as_str(), "fetching" | "distilling") {
+            now
+        } else {
+            stage_ms
+        };
+        Ok(Some(BriefingProgress {
+            date: row.get("date"),
+            stage,
+            elapsed_ms: (end - row.get::<i64, _>("started_ms")).max(0),
+            stage_elapsed_ms: (now - stage_ms).max(0),
+            total: row.get("total"),
+            by_domain: serde_json::from_str(row.get("by_domain"))?,
+            missing: serde_json::from_str(row.get("missing"))?,
+            error: row.get("error"),
+        }))
+    }
+
+    /// Cancellation and publication compete for the same SQLite write lock.
+    /// A cancelled or superseded worker can never overwrite today's issue.
+    pub(crate) async fn finish_briefing(&self, id: &str, b: &Briefing) -> Result<bool> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let changed = sqlx::query(
+            "UPDATE sin90_briefing_runs SET stage = 'done', stage_ms = ?
+             WHERE run_id = ? AND date = ? AND stage = 'distilling'",
+        )
+        .bind(now_ms())
+        .bind(id)
+        .bind(&b.date)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        Self::write_briefing(&mut tx, b).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Insert or OVERWRITE the briefing for b.date, resetting heard flags.
     pub async fn save_briefing(&self, b: &Briefing) -> Result<()> {
+        Self::write_briefing(&mut *self.pool().acquire().await?, b).await
+    }
+
+    async fn write_briefing(conn: &mut sqlx::SqliteConnection, b: &Briefing) -> Result<()> {
         let items = serde_json::to_string(&b.items)?;
         sqlx::query(
             "INSERT INTO sin90_briefings (date, opening, items, model, generated_at, reason)
@@ -74,7 +228,7 @@ impl Sin90Store {
         .bind(&b.model)
         .bind(&b.generated_at)
         .bind(&b.reason)
-        .execute(self.pool())
+        .execute(conn)
         .await?;
         Ok(())
     }
