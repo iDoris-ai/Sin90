@@ -222,6 +222,9 @@ async fn run_as_agent24_module() -> Result<(), Box<dyn std::error::Error>> {
     // T5.1.2: `Some` only when the kernel granted `_a24/model/` at
     // handshake — `Sin90State::model`'s own doc.
     state.model = model;
+    if let Some(net) = clients.net {
+        state.net = Some(std::sync::Arc::new(net));
+    }
 
     tracing::info!("sin90: accepting on kernel-bound listener");
     // T3.2.3, `test-hooks` only: grab the `Arc<ActorKeys>` `state` already

@@ -369,6 +369,7 @@ mod tests {
             scheduler: crate::adapter_agent24::clients::SchedulerClient::new(conn),
             memory: crate::adapter_agent24::clients::MemoryClient::new(conn),
             approval: crate::adapter_agent24::clients::ApprovalClient::new(conn),
+            net: crate::adapter_agent24::clients::NetClient::new(conn),
         })
     }
 

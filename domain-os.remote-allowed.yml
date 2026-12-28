@@ -12,13 +12,14 @@
 # Agent24 的 ME-3 专项已于 2026-09-20 整体收口（T9/ME-3f 黑盒验收合入 main），
 # 进程外挂载的阻塞条件已经解除，见 docs/STATUS.md。
 name: sin90
-version: "0.11.0"
+version: "0.12.0"
 route_namespace: /api/v1/sin90
 event_module: sin90
 data_dir: ~/.agent24/os/sin90/
 
 requires_models: []
-requires_apis: []
+requires_apis: ["https://blog.mushroom.cv"]
+notifies: ["reminder.due"]
 requires_deps: []
 
 # 只写真正用到的（architecture.md「与内核的契约」）。T3.2.1 起加 memory/approval/
@@ -28,7 +29,7 @@ requires_deps: []
 # 客户端就是 None（T3.2.1，见 src/adapter_agent24/clients/）。T5.1.2 起加 models：
 # classify/summarize/propose 的引擎梯经 `_a24/model/complete` 请求本地/executive 推理
 # （design §11.3）。
-kernel_capabilities: [events, memory, approval, scheduler, models]
+kernel_capabilities: [events, memory, approval, scheduler, models, net]
 
 # 测试包 B 独有：只用来在夹具/黑盒测试里练 executive 路径（J16/J23），绝不出现在
 # 正式包（DESIGN-LIFEOS.md §2 #26 / §11.3.2 的硬约束，J10c 钉住）。

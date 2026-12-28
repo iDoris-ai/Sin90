@@ -482,13 +482,8 @@ async fn ts10_out_events_emit_routine_paused() {
 ///   whatever manifest bytes were actually sent) — so this test uses the
 ///   REAL `crate::ai::MANIFEST_YAML` to exercise that derivation
 ///   faithfully, which necessarily changes the digest too. `capabilities`
-///   itself IS still compared against the golden fixture: `domain-os.yml`'s
-///   `kernel_capabilities` line is independently pinned equal to the OLD
-///   `INITIALIZE_CAPABILITIES` constant (`adapter_agent24::mod`'s own
-///   pre-migration `initialize_capabilities_matches_domain_os_yml_kernel_
-///   capabilities` test, ported to the SDK's own `manifest::facts_from_yaml`
-///   — proto's test suite), so the derived list here is expected to be
-///   BYTE-IDENTICAL to what was recorded.
+///   itself IS still compared against the golden fixture, updated for
+///   the `net` capability in Sin90 0.12.
 #[tokio::test]
 async fn ts10_out_handshake_initialize_params() {
     use agent24_os_sdk::testing::{noop_hook, FakeEndpoint};
