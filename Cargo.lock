@@ -2507,7 +2507,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sin90"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "agent24-os-proto",
  "agent24-os-sdk",
@@ -2527,6 +2527,7 @@ dependencies = [
  "rustix 0.38.44",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "sqlx",
  "syn 2.0.119",

@@ -1,6 +1,6 @@
 [package]
 name = "sin90"
-version = "0.12.1"
+version = "0.13.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Sin90 — 个人助理领域 OS，Agent24 的参考实现之一"
@@ -106,4 +106,7 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 # checker cannot live inside `ai/` without failing its own check.
 syn = { version = "2", features = ["full", "visit"] }
 proc-macro2 = "1"
+# Test-only: `tests/operations_declared.rs` reads `domain-os.yml`'s `operations:`
+# (already in the lock via the Agent24 crates; same 0.9 line Agent24 parses with).
+serde_yaml = "0.9"
 

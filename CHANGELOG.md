@@ -1,5 +1,13 @@
 # 变更记录
 
+## 0.13.0
+
+**要求 Agent24 内核协议版本 ≥ 5（0.7.15 及更早的内核会以「内核版本太旧」拒绝加载）。**
+
+- `domain-os.yml` 新增 `operations:`，按 Agent24 模块加载标准（COMPONENT-SPEC-v1 甲.6）声明全部 84 个对外 HTTP 操作：33 个 `read`、47 个 `write`、4 个 `confirm`（导出全部数据、导入、清空数据、恢复备份，每次调用都要在场确认）。声明是关闭式的，表外的请求由内核回 404 `operation_not_declared`。清单同时写 `min_daemon_protocol: 5`。
+- 新增 `tests/operations_declared.rs`：把声明与 `src/http/mod.rs` 实际注册的路由逐条对照，并核对访问档位。加了路由忘了声明，测试会失败。
+- 业务接口与数据没有变化。
+
 ## 0.12.1
 
 **要求 Agent24 不低于 0.7.15。**
