@@ -46,6 +46,12 @@ docs/STATUS.md       今天能做什么/不能做什么，以及怎么自己核�
 docs/DEVELOPMENT.md  开发建议
 ```
 
+## 操作声明
+
+从 0.13.0 起，`domain-os.yml` 的 `operations:` 列出 Sin90 经 Agent24 内核对外提供的全部 HTTP 操作（方法、路径、访问档位）。声明是关闭式的：表外的请求由内核直接回 404 `operation_not_declared`。档位：只读为 `read`；普通写入为 `write`；清空数据、恢复备份、导入、导出全部数据为 `confirm`，每次调用都要用户在场确认。
+
+需要 Agent24 内核协议版本 ≥ 5；更旧的内核会以「内核版本太旧」拒绝加载。在 `src/http/mod.rs` 加路由时必须同时补声明，`tests/operations_declared.rs` 会逐条对照。
+
 ## 每日简报
 
 Sin90 0.12.1 要求 Agent24 ≥ 0.7.15。桌面用 human 身份向
