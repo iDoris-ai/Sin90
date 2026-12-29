@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "agent24-domain"
 version = "0.7.15"
-source = "git+https://github.com/iDoris-ai/Agent24?tag=agent24-os-sdk-v0.3.0#e45e4f9a5aee2b95b1d205c116166c96127d1798"
+source = "git+https://github.com/iDoris-ai/Agent24?rev=6dd891de60087da86da09de1c46b8e7c9975e19d#6dd891de60087da86da09de1c46b8e7c9975e19d"
 dependencies = [
  "agent24-protocol",
  "async-trait",
@@ -20,7 +20,7 @@ dependencies = [
 [[package]]
 name = "agent24-os-fd"
 version = "0.1.0"
-source = "git+https://github.com/iDoris-ai/Agent24?tag=agent24-os-sdk-v0.3.0#e45e4f9a5aee2b95b1d205c116166c96127d1798"
+source = "git+https://github.com/iDoris-ai/Agent24?rev=6dd891de60087da86da09de1c46b8e7c9975e19d#6dd891de60087da86da09de1c46b8e7c9975e19d"
 dependencies = [
  "rustix 1.1.5",
 ]
@@ -28,7 +28,7 @@ dependencies = [
 [[package]]
 name = "agent24-os-proto"
 version = "0.7.15"
-source = "git+https://github.com/iDoris-ai/Agent24?tag=agent24-os-sdk-v0.3.0#e45e4f9a5aee2b95b1d205c116166c96127d1798"
+source = "git+https://github.com/iDoris-ai/Agent24?rev=6dd891de60087da86da09de1c46b8e7c9975e19d#6dd891de60087da86da09de1c46b8e7c9975e19d"
 dependencies = [
  "agent24-domain",
  "agent24-os-fd",
@@ -52,7 +52,7 @@ dependencies = [
 [[package]]
 name = "agent24-os-sdk"
 version = "0.3.0"
-source = "git+https://github.com/iDoris-ai/Agent24?tag=agent24-os-sdk-v0.3.0#e45e4f9a5aee2b95b1d205c116166c96127d1798"
+source = "git+https://github.com/iDoris-ai/Agent24?rev=6dd891de60087da86da09de1c46b8e7c9975e19d#6dd891de60087da86da09de1c46b8e7c9975e19d"
 dependencies = [
  "agent24-os-proto",
  "axum",
@@ -66,7 +66,7 @@ dependencies = [
 [[package]]
 name = "agent24-protocol"
 version = "0.7.15"
-source = "git+https://github.com/iDoris-ai/Agent24?tag=agent24-os-sdk-v0.3.0#e45e4f9a5aee2b95b1d205c116166c96127d1798"
+source = "git+https://github.com/iDoris-ai/Agent24?rev=6dd891de60087da86da09de1c46b8e7c9975e19d#6dd891de60087da86da09de1c46b8e7c9975e19d"
 dependencies = [
  "chrono",
  "fs2",
@@ -2507,7 +2507,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sin90"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "agent24-os-proto",
  "agent24-os-sdk",
