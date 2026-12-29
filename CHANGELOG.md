@@ -1,5 +1,12 @@
 # 变更记录
 
+## 0.13.1
+
+**要求 Agent24 内核协议版本 ≥ 5。**
+
+- 修复 0.13.0 在 Agent24 内核下无法启动。模块内嵌的 Agent24 SDK 仍是协议 4 的版本，启动时用它的清单解析器校验随包的 `domain-os.yml`，读不懂 `operations` 和 `min_daemon_protocol: 5`，握手前就退出（日志 `ManifestCheck(InvalidYaml { origin: "embedded" })`），连续 5 次后被内核停止重启。现在 SDK 改用带协议 5 的 Agent24 提交（`ab/ui` 6dd891de6）。Agent24 发布新的 SDK 标签后会换回标签。
+- 业务接口、数据和操作声明没有变化。
+
 ## 0.13.0
 
 **要求 Agent24 内核协议版本 ≥ 5（0.7.15 及更早的内核会以「内核版本太旧」拒绝加载）。**
