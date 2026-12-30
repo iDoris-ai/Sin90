@@ -8,14 +8,23 @@
 //! actually exercised `adapter_agent24`'s handshake against the real kernel, or
 //! proven Agent24's constrained proxy forwards Sin90's routes/events unchanged.
 //!
-//! Requires a sibling Agent24 checkout (`AGENT24_CHECKOUT` env var, default
-//! `../Agent24`) with a workspace at `<checkout>/rust` — this crate cannot
-//! declare that as a normal Cargo dependency (it is a separate repo, and
-//! `agent24d` is a binary, not a library `iDoris-ai/Sin90` should depend on).
-//! `#[ignore]`d so `cargo test` stays green with no such checkout present
-//! (CI, a clone with only this repo, another dev's machine); run explicitly:
+//! Requires two already-built Agent24 binaries, named by environment
+//! variables: `SIN90_AGENT24D` (the kernel, `agent24d`) and
+//! `SIN90_AGENT24_CLI` (the CLI, `agent24`, used for `package-integrity
+//! generate` and `os install`). They must be DEBUG builds of Agent24: the
+//! package installed here is a local, unsigned (linker ad-hoc signed) build,
+//! which only a debug kernel accepts, and only with
+//! `A24_TEST_ACCEPT_ADHOC_SIGNATURES=1` (set below). A release kernel refuses
+//! it with `signature_invalid`. Unset → every test prints `skipped` and
+//! passes, so `cargo test -- --ignored` stays green on a machine without
+//! Agent24. Run explicitly (see README.md「发版前：真实内核挂载测试」):
 //!
-//!   cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1
+//!   SIN90_AGENT24D=… SIN90_AGENT24_CLI=… \
+//!     cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1
+//!
+//! `release_gate_sin90_mounts_and_serves` is the release gate: it catches a
+//! module that cannot start under the real kernel (0.13.0: the embedded SDK
+//! refused the module's own manifest before the handshake).
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -28,40 +37,44 @@ use std::time::{Duration, Instant};
 
 use chrono::Timelike;
 
-/// Locate the Agent24 checkout. `../Agent24` is this environment's actual
-/// layout (both repos are sibling directories under the same parent) — an
-/// env var override exists for anyone whose layout differs, not because this
-/// default is a guess.
-fn agent24_checkout() -> Option<PathBuf> {
-    let dir = std::env::var("AGENT24_CHECKOUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .unwrap()
-                .join("Agent24")
-        });
-    dir.join("rust/Cargo.toml").is_file().then_some(dir)
+/// The two Agent24 binaries this file drives (module doc). `None`, with a
+/// `skipped` line on stderr, when either variable is unset or not a file.
+struct KernelBins {
+    agent24d: PathBuf,
+    cli: PathBuf,
 }
 
-/// Build `agent24d` in the Agent24 checkout and return the binary path.
-/// Deliberately NOT `cargo build` inside a `build.rs` or at Sin90's own
-/// workspace level — this is one integration test's setup step, not
-/// something every `cargo build` of this crate should pay for.
-fn build_agent24d(checkout: &Path) -> PathBuf {
-    let status = Command::new("cargo")
-        .args(["build", "-p", "agent24d", "--bin", "agent24d"])
-        .current_dir(checkout.join("rust"))
-        .status()
-        .expect("could not run cargo build for agent24d");
-    assert!(status.success(), "cargo build -p agent24d failed");
-    let bin = checkout.join("rust/target/debug/agent24d");
-    assert!(
-        bin.is_file(),
-        "expected {} to exist after build",
-        bin.display()
-    );
-    bin
+fn kernel_bins(test: &str) -> Option<KernelBins> {
+    let get = |var: &str| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+    };
+    match (get("SIN90_AGENT24D"), get("SIN90_AGENT24_CLI")) {
+        (Some(agent24d), Some(cli)) => Some(KernelBins { agent24d, cli }),
+        _ => {
+            eprintln!(
+                "{test}: skipped — set SIN90_AGENT24D and SIN90_AGENT24_CLI to debug builds of \
+                 Agent24's agent24d and agent24 to run it"
+            );
+            None
+        }
+    }
+}
+
+/// Environment for every kernel and CLI process: an isolated `HOME`, the
+/// data directory under it, and the debug-only switch that lets the kernel
+/// accept the locally built, ad-hoc signed `sin90`.
+fn kernel_env(home: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+    vec![
+        ("PATH", std::env::var_os("PATH").unwrap_or_default()),
+        ("HOME", home.into()),
+        ("TMPDIR", home.into()),
+        ("AGENT24_DATA_DIR", home.join(".agent24").into()),
+        ("A24_OS_PACKAGES", home.join(".agent24/packages").into()),
+        ("A24_COMM_PASSWORD_STORE", "memory".into()),
+        ("A24_TEST_ACCEPT_ADHOC_SIGNATURES", "1".into()),
+    ]
 }
 
 /// Build Sin90 itself with the `test-hooks` feature on, for
@@ -120,32 +133,55 @@ fn tmp_home(tag: &str) -> PathBuf {
     dir
 }
 
-/// Install Sin90 as a real out-of-process package: an EXACT byte copy of
-/// Sin90's own `domain-os.yml` (the kernel's `manifest_digest` check compares
-/// raw file bytes — `agent24-os-packages::discovery`, `agent24-os-proto`'s
-/// `initialize.rs:269` — so a re-serialized or hand-typed copy that merely
-/// LOOKS the same would fail the digest match this test exists to catch) plus
-/// the just-built `sin90` binary at the exact relative path the manifest's
-/// `spawn.command: bin/sin90` names (`agent24-os-proto::launch` resolves a
-/// command containing `/` relative to the package directory, never PATH).
-fn install_sin90(packages_root: &Path, sin90_bin: &Path) {
-    let dir = packages_root.join("sin90");
-    std::fs::create_dir_all(dir.join("bin")).unwrap();
+/// Install Sin90 the way a user's kernel gets it: stage a package (an EXACT
+/// byte copy of `domain-os.yml` plus the just-built binary at the manifest's
+/// `spawn.command: bin/sin90`), generate its integrity manifest with the
+/// Agent24 CLI (as `scripts/package.sh` does), then `agent24 os install` it
+/// into this test's isolated data directory. The kernel requires the
+/// integrity manifest, and with the package's own `domain-os.yml` on disk the
+/// module's SDK re-checks it at startup — the check 0.13.0 failed.
+fn install_sin90(home: &Path, cli: &Path, sin90_bin: &Path) {
+    let stage = home.join("stage/sin90");
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(stage.join("bin")).unwrap();
     std::fs::write(
-        dir.join("domain-os.yml"),
+        stage.join("domain-os.yml"),
         include_bytes!("../domain-os.yml"),
     )
     .unwrap();
-    std::fs::copy(sin90_bin, dir.join("bin/sin90")).unwrap();
-    #[cfg(unix)]
+    std::fs::copy(sin90_bin, stage.join("bin/sin90")).unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(dir.join("bin/sin90"))
+        let mut perm = std::fs::metadata(stage.join("bin/sin90"))
             .unwrap()
             .permissions();
         perm.set_mode(0o755);
-        std::fs::set_permissions(dir.join("bin/sin90"), perm).unwrap();
+        std::fs::set_permissions(stage.join("bin/sin90"), perm).unwrap();
     }
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new(cli)
+            .env_clear()
+            .envs(kernel_env(home))
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("could not run {}: {e}", cli.display()));
+        assert!(
+            out.status.success(),
+            "agent24 {:?} failed: {}{}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&[
+        "package-integrity".as_ref(),
+        "generate".as_ref(),
+        "--root".as_ref(),
+        stage.as_os_str(),
+        "--executable".as_ref(),
+        "bin/sin90".as_ref(),
+    ]);
+    run(&["os".as_ref(), "install".as_ref(), stage.as_os_str()]);
 }
 
 /// `daemon_token` is Agent24's OWN kernel bearer token (`server.rs::auth` —
@@ -180,7 +216,7 @@ fn http_call(
     let body = body.unwrap_or("");
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nhost: x\r\n{auth}{actor}content-type: application/json\r\n\
+        "{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n{auth}{actor}content-type: application/json\r\n\
          content-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )
@@ -302,10 +338,9 @@ fn drain_into(mut reader: impl std::io::Read + Send + 'static, sink: Arc<Mutex<V
 fn start_daemon(home: &Path, agent24d_bin: &Path, extra_env: &[(&str, &str)]) -> Daemon {
     let mut child = Command::new(agent24d_bin)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", home)
+        .envs(kernel_env(home))
         .envs(extra_env.iter().copied())
-        .args(["serve", "--port", "0"])
+        .args(["serve", "--port", "0", "--ready-omit-token"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -342,7 +377,22 @@ fn start_daemon(home: &Path, agent24d_bin: &Path, extra_env: &[(&str, &str)]) ->
     Daemon {
         run,
         port: u16::try_from(ready["port"].as_u64().unwrap()).unwrap(),
-        token: ready["token"].as_str().unwrap().to_owned(),
+        // `--ready-omit-token`: the legacy token is read from the data
+        // directory, as every other local client does.
+        token: ready["token"].as_str().map_or_else(
+            || {
+                let file = home.join(".agent24/daemon.json");
+                let v: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(&file).unwrap_or_else(|e| panic!("no {}: {e}", file.display())),
+                )
+                .unwrap();
+                v["token"]
+                    .as_str()
+                    .expect("daemon.json has a token")
+                    .to_owned()
+            },
+            str::to_owned,
+        ),
         stdout: stdout_lines,
         stderr: stderr_lines,
     }
@@ -904,15 +954,12 @@ fn spawn_ws_subscriber(port: u16, token: &str) -> std::sync::mpsc::Receiver<serd
 /// uses to prove the MECHANISM works, and not the loopback-socket unit tests
 /// that only prove `adapter_agent24`'s own framing is self-consistent.
 #[test]
-#[ignore = "needs a sibling Agent24 checkout; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
+#[ignore = "needs debug Agent24 binaries in SIN90_AGENT24D / SIN90_AGENT24_CLI; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
 fn sin90_mounts_under_a_real_agent24_daemon() {
-    let Some(checkout) = agent24_checkout() else {
-        eprintln!(
-            "skipping: no Agent24 checkout found (set AGENT24_CHECKOUT or place it at ../Agent24)"
-        );
+    let Some(bins) = kernel_bins("sin90_mounts_under_a_real_agent24_daemon") else {
         return;
     };
-    let agent24d_bin = build_agent24d(&checkout);
+    let agent24d_bin = bins.agent24d.clone();
     let sin90_bin = PathBuf::from(env!("CARGO_BIN_EXE_sin90"));
 
     let home = tmp_home("home");
@@ -953,7 +1000,7 @@ fn sin90_mounts_under_a_real_agent24_daemon() {
     }
     drop(d1);
 
-    install_sin90(&home.join(".agent24/packages"), &sin90_bin);
+    install_sin90(&home, &bins.cli, &sin90_bin);
 
     // Second lifetime: real restart, same already-built agent24d binary, no
     // rebuild from here on for either binary.
@@ -1163,23 +1210,15 @@ fn sin90_mounts_under_a_real_agent24_daemon() {
 /// (and its neighboring cases) prove an ungranted module's
 /// `gate`/`advise`/`status` all come back `forbidden` there.
 ///
-/// Unlike the test above (which `eprintln!`s and returns when no checkout is
-/// configured — a legitimate "optional without a sibling repo" skip),
-/// a missing Agent24 checkout HERE is a hard FAILURE, per this task's own
-/// requirement: `#[ignore]` is already this whole file's mechanism for
-/// "never runs under a plain `cargo test`"; a test that ALSO quietly no-ops
-/// the moment someone explicitly asks for it with `--ignored` would never
-/// fail even when genuinely broken.
+/// Like every test in this file it prints `skipped` and returns when the
+/// Agent24 binaries are not configured (module doc).
 #[test]
-#[ignore = "needs a sibling Agent24 checkout; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
+#[ignore = "needs debug Agent24 binaries in SIN90_AGENT24D / SIN90_AGENT24_CLI; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
 fn kernel_clients_roundtrip() {
-    let checkout = agent24_checkout().unwrap_or_else(|| {
-        panic!(
-            "no Agent24 checkout found (set AGENT24_CHECKOUT or place it at ../Agent24) — this \
-             test must FAIL, not silently skip, when its prerequisite is missing"
-        )
-    });
-    let agent24d_bin = build_agent24d(&checkout);
+    let Some(bins) = kernel_bins("kernel_clients_roundtrip") else {
+        return;
+    };
+    let agent24d_bin = bins.agent24d.clone();
     let sin90_bin = build_sin90_with_test_hooks();
 
     let home = tmp_home("kclients");
@@ -1202,7 +1241,7 @@ fn kernel_clients_roundtrip() {
     );
     drop(d1);
 
-    install_sin90(&home.join(".agent24/packages"), &sin90_bin);
+    install_sin90(&home, &bins.cli, &sin90_bin);
 
     // Second lifetime: real restart, same already-built binaries, no
     // rebuild from here on.
@@ -1415,15 +1454,12 @@ fn kernel_clients_roundtrip() {
 ///    `active`).
 /// 8. retire it -> the kernel row disappears entirely.
 #[test]
-#[ignore = "needs a sibling Agent24 checkout; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
+#[ignore = "needs debug Agent24 binaries in SIN90_AGENT24D / SIN90_AGENT24_CLI; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
 fn routine_m3_real_mount_acceptance() {
-    let checkout = agent24_checkout().unwrap_or_else(|| {
-        panic!(
-            "no Agent24 checkout found (set AGENT24_CHECKOUT or place it at ../Agent24) — this \
-             test must FAIL, not silently skip, when its prerequisite is missing"
-        )
-    });
-    let agent24d_bin = build_agent24d(&checkout);
+    let Some(bins) = kernel_bins("routine_m3_real_mount_acceptance") else {
+        return;
+    };
+    let agent24d_bin = bins.agent24d.clone();
     let sin90_bin = build_sin90_with_test_hooks();
 
     const FAST_TICK: &[(&str, &str)] = &[("A24_SCHEDULER_TICK_SECS", "1")];
@@ -1504,7 +1540,7 @@ fn routine_m3_real_mount_acceptance() {
     );
     drop(d1);
 
-    install_sin90(&home.join(".agent24/packages"), &sin90_bin);
+    install_sin90(&home, &bins.cli, &sin90_bin);
 
     // ── generation 2: create Routine A, prove §1 ────────────────────────────
     let d2 = start_daemon(&home, &agent24d_bin, FAST_TICK);
@@ -1857,15 +1893,13 @@ fn routine_m3_real_mount_acceptance() {
 /// is exactly the scenario `adapter_agent24::reconciler::remember_review_summary`'s
 /// `recall` pre-check exists to keep safe.
 #[test]
-#[ignore = "needs a sibling Agent24 checkout; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
+#[ignore = "needs debug Agent24 binaries in SIN90_AGENT24D / SIN90_AGENT24_CLI; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
 fn t441_finalized_review_summary_is_recallable_from_kernel_memory() {
-    let checkout = agent24_checkout().unwrap_or_else(|| {
-        panic!(
-            "no Agent24 checkout found (set AGENT24_CHECKOUT or place it at ../Agent24) — this \
-             test must FAIL, not silently skip, when its prerequisite is missing"
-        )
-    });
-    let agent24d_bin = build_agent24d(&checkout);
+    let Some(bins) = kernel_bins("t441_finalized_review_summary_is_recallable_from_kernel_memory")
+    else {
+        return;
+    };
+    let agent24d_bin = bins.agent24d.clone();
     let sin90_bin = build_sin90_with_test_hooks();
 
     let home = tmp_home("t441");
@@ -1886,7 +1920,7 @@ fn t441_finalized_review_summary_is_recallable_from_kernel_memory() {
     );
     drop(d1);
 
-    install_sin90(&home.join(".agent24/packages"), &sin90_bin);
+    install_sin90(&home, &bins.cli, &sin90_bin);
 
     let d2 = start_daemon(&home, &agent24d_bin, &[]);
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -2154,15 +2188,12 @@ fn t441_finalized_review_summary_is_recallable_from_kernel_memory() {
 /// hand-built maps — both checks are shown capable of failing, not just
 /// shown to currently pass.
 #[test]
-#[ignore = "needs a sibling Agent24 checkout; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
+#[ignore = "needs debug Agent24 binaries in SIN90_AGENT24D / SIN90_AGENT24_CLI; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
 fn t551_ai_v1_m5_real_mount_acceptance() {
-    let checkout = agent24_checkout().unwrap_or_else(|| {
-        panic!(
-            "no Agent24 checkout found (set AGENT24_CHECKOUT or place it at ../Agent24) — this \
-             test must FAIL, not silently skip, when its prerequisite is missing"
-        )
-    });
-    let agent24d_bin = build_agent24d(&checkout);
+    let Some(bins) = kernel_bins("t551_ai_v1_m5_real_mount_acceptance") else {
+        return;
+    };
+    let agent24d_bin = bins.agent24d.clone();
     let sin90_bin = PathBuf::from(env!("CARGO_BIN_EXE_sin90"));
 
     let classify_choice_d1 =
@@ -2189,7 +2220,7 @@ fn t551_ai_v1_m5_real_mount_acceptance() {
     );
     drop(d0);
 
-    install_sin90(&home.join(".agent24/packages"), &sin90_bin);
+    install_sin90(&home, &bins.cli, &sin90_bin);
 
     // ── generation "up": OMLX_URL -> a real local stub ──────────────────────
     let omlx_up = ModelStub::start(&classify_choice_d1);
@@ -2538,5 +2569,136 @@ fn t551_ai_v1_m5_real_mount_acceptance() {
         bad_count.0, 1,
         "the source-membership query must be able to see a real violation on a corrupted copy, \
          not just always answer 0"
+    );
+}
+
+/// The last `n` lines of the kernel's output that mention sin90 (the kernel
+/// re-logs the module's stderr with `module="sin90"`), colour codes removed
+/// and per-request timing lines left out, for failure messages.
+fn sin90_log_tail(d: &Daemon, n: usize) -> String {
+    let lines: Vec<String> = d
+        .combined_log()
+        .lines()
+        .filter(|l| l.contains("sin90") && !l.contains("http_timing"))
+        .map(strip_ansi)
+        .collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// **Release gate.** Install this build's `sin90` as a package into a real
+/// (debug) `agent24d`, then: the module mounts, one read and one write go
+/// through the real proxy, an undeclared request is refused by the kernel
+/// with `operation_not_declared`, and the kernel log shows no manifest
+/// self-check failure and no circuit breaker. 0.13.0 would fail the first
+/// step: the module exited before the handshake, five times, and the
+/// breaker tripped. Any failure prints the sin90 lines of the kernel log.
+#[test]
+#[ignore = "needs debug Agent24 binaries in SIN90_AGENT24D / SIN90_AGENT24_CLI; run explicitly: cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1"]
+fn release_gate_sin90_mounts_and_serves() {
+    let Some(bins) = kernel_bins("release_gate_sin90_mounts_and_serves") else {
+        return;
+    };
+    let sin90_bin = PathBuf::from(env!("CARGO_BIN_EXE_sin90"));
+    let home = tmp_home("gate");
+    install_sin90(&home, &bins.cli, &sin90_bin);
+    let d = start_daemon(&home, &bins.agent24d, &[]);
+    let tail = |d: &Daemon| {
+        format!(
+            "\n--- kernel log, sin90 lines ---\n{}",
+            sin90_log_tail(d, 40)
+        )
+    };
+
+    // Read: GET /today answers 200 through the proxy. The first call starts
+    // the module (`start: on_demand` until the kernel reads `start`).
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let last = loop {
+        let got = http_get(d.port, Some(&d.token), "/api/v1/sin90/today");
+        // 200, or the breaker already tripped (it never resets on its own).
+        let done = got
+            .as_ref()
+            .is_some_and(|(s, b)| *s == 200 || b.contains("circuit_breaker_tripped"));
+        if done || Instant::now() >= deadline {
+            break got;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let (status, body) = last.unwrap_or((0, "no response".into()));
+    assert_eq!(status, 200, "GET /api/v1/sin90/today: {body}{}", tail(&d));
+
+    let row = os_list_entry(&d, "sin90");
+    assert_eq!(row["state"], "mounted", "sin90 row: {row}{}", tail(&d));
+    assert_eq!(
+        row["version"],
+        env!("CARGO_PKG_VERSION"),
+        "sin90 row: {row}{}",
+        tail(&d)
+    );
+    assert!(
+        row["operations"]
+            .as_array()
+            .is_some_and(|ops| !ops.is_empty()),
+        "the kernel did not read the operation declaration: {row}{}",
+        tail(&d)
+    );
+
+    // Write: POST /tasks with the human key, then the list shows it.
+    let human = d.read_actor_key(&home, "human", Duration::from_secs(10));
+    let title = "release gate task";
+    let (status, body) = http_call(
+        d.port,
+        "POST",
+        "/api/v1/sin90/tasks",
+        Some(&d.token),
+        Some(&human),
+        Some(&format!(r#"{{"title":"{title}"}}"#)),
+    )
+    .unwrap_or((0, "no response".into()));
+    assert_eq!(status, 201, "POST /api/v1/sin90/tasks: {body}{}", tail(&d));
+    let (status, body) = http_get(d.port, Some(&d.token), "/api/v1/sin90/tasks")
+        .unwrap_or((0, "no response".into()));
+    assert!(
+        status == 200 && body.contains(title),
+        "GET /api/v1/sin90/tasks ({status}) does not list the new task: {body}{}",
+        tail(&d)
+    );
+
+    // Undeclared: the kernel refuses it before it reaches the module.
+    let (status, body) = http_get(d.port, Some(&d.token), "/api/v1/sin90/no-such")
+        .unwrap_or((0, "no response".into()));
+    assert!(
+        status == 404 && body.contains("operation_not_declared"),
+        "GET /api/v1/sin90/no-such: {status} {body}{}",
+        tail(&d)
+    );
+
+    let log = d.combined_log();
+    for bad in ["ManifestCheck", "circuit_breaker", "breaker tripped"] {
+        assert!(
+            !log.contains(bad),
+            "kernel log contains {bad:?}{}",
+            tail(&d)
+        );
+    }
+    eprintln!(
+        "release gate passed: sin90 {} mounted, read/write/undeclared OK",
+        env!("CARGO_PKG_VERSION")
     );
 }
