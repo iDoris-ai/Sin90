@@ -91,6 +91,28 @@ workflow artifact）。推送 `vX.Y.Z` 形式的 tag 时自动创建 Release，�
 Linux 包和只覆盖这些包的 `SHA256SUMS`；也可以用 `workflow_dispatch`
 （`dry_run` 默认 `true`，只构建不发布）手动触发。
 
+### 发版前：真实内核挂载测试
+
+打 tag 之前，必须用真实的 `agent24d` 跑一遍 `tests/agent24_mount_blackbox.rs`。0.13.0 的单元测试全过，但模块在 Agent24 内核下启动不了，这条测试能挡住这类问题。
+
+1. 构建调试版 Agent24 内核和 CLI。这里要的是调试版：测试安装的是本地构建、未签名的 sin90，发布版内核会拒绝它。在 Agent24 仓库的 `rust/` 目录下运行：
+
+   ```bash
+   cargo build -p agent24d -p agent24-cli
+   cp target/debug/agent24d target/debug/agent24 <某个目录>/
+   ```
+
+   Agent24 的提交选和 `Cargo.toml` 里 `agent24-os-sdk` 相同、或比它更新的版本。
+2. 在本仓库运行：
+
+   ```bash
+   SIN90_AGENT24D=<某个目录>/agent24d SIN90_AGENT24_CLI=<某个目录>/agent24 \
+     cargo test --test agent24_mount_blackbox -- --ignored --test-threads=1 release_gate
+   ```
+
+   通过时输出 `release gate passed`。测试在临时目录里安装本次构建的 sin90，然后依次检查：内核挂载到 `mounted`；`GET /sin90/today` 返回 200；`POST /sin90/tasks` 返回 201，且任务出现在列表里；表外请求返回 404 `operation_not_declared`；日志里没有 `ManifestCheck`，模块也没有被停止重启（熔断）。失败时会打印内核日志里与 sin90 相关的部分。
+3. 两个环境变量没有设置时，测试只打印 `skipped` 就返回，不会报错，所以要看到 `release gate passed` 才算跑过。去掉末尾的 `release_gate` 会连同本文件的其他真实挂载测试一起跑。
+
 ## 许可
 
 Apache-2.0，与 Agent24 一致。数字公共物品：开源、免费、无许可。
